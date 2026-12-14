@@ -38,6 +38,19 @@ export interface Wallpaper {
 }
 
 
+export interface Photo {
+  id: string;
+  filename: string;
+  url: string;
+  thumbnail_url?: string;
+  media_type: "gif" | "image";
+  width: number;
+  height: number;
+  size: number;
+  created_at: string;
+}
+
+
 export interface FirmwareVersion {
   id: string;
   version: string;

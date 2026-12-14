@@ -9,6 +9,7 @@ import (
 	"github.com/domos/backend-go/internal/auth"
 	"github.com/domos/backend-go/internal/devices"
 	"github.com/domos/backend-go/internal/ota"
+	"github.com/domos/backend-go/internal/photos"
 	"github.com/domos/backend-go/internal/themes"
 	"github.com/domos/backend-go/internal/wallpapers"
 	applogger "github.com/domos/backend-go/pkg/logger"
@@ -42,6 +43,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&devices.Device{},
 		&themes.Theme{},
 		&wallpapers.Wallpaper{},
+		&photos.Photo{},
 		&ota.FirmwareVersion{},
 	)
 }

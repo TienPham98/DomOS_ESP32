@@ -64,3 +64,11 @@ export async function setBoardWallpaper(wallpaperId: string): Promise<void> {
 export async function syncBoardWallpapers(): Promise<void> {
   await postBoardCommand({ command: "wallpaper", action: "sync" });
 }
+
+export async function setBoardPhoto(photoId: string): Promise<void> {
+  await postBoardCommand({ command: "photo", action: "set", photo_id: photoId });
+}
+
+export async function syncBoardPhotos(): Promise<void> {
+  await postBoardCommand({ command: "photo", action: "sync" });
+}

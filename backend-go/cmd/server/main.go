@@ -13,6 +13,7 @@ import (
 	"github.com/domos/backend-go/internal/devices"
 	"github.com/domos/backend-go/internal/mqtt"
 	"github.com/domos/backend-go/internal/ota"
+	"github.com/domos/backend-go/internal/photos"
 	"github.com/domos/backend-go/internal/themes"
 	"github.com/domos/backend-go/internal/wallpapers"
 	"github.com/domos/backend-go/internal/websocket"
@@ -104,6 +105,9 @@ func main() {
 
 	wallpaperHandler := wallpapers.NewHandler(db, cfg.UploadDir, publicURLBase+"/wallpapers", mqttClient)
 	wallpapers.RegisterRoutes(api, wallpaperHandler)
+
+	photoHandler := photos.NewHandler(db, cfg.UploadDir, publicURLBase+"/photos", mqttClient)
+	photos.RegisterRoutes(api, photoHandler)
 
 	// Everything below requires a valid JWT.
 	protected := api.Group("", auth.Protected(cfg.JWTSecret))

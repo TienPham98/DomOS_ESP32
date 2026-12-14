@@ -17,6 +17,11 @@
 #include "cJSON.h"
 #include "lvgl.h"
 #include "extra/libs/sjpg/tjpgd.h"
+#if LV_USE_GIF
+#include "extra/libs/gif/lv_gif.h"
+#endif
+#include <cctype>
+#include <cerrno>
 #include "services/assistant/assistant_service.h"
 #include "services/media/media_service.h"
 #include "services/mqtt/mqtt_service.h"
@@ -69,6 +74,27 @@ void ProcessWallpaperCommand(void *context)
     vTaskDelete(nullptr);
 }
 
+struct PendingPhotoCommand {
+    AppManager *manager;
+    bool sync;
+    std::string url;
+    std::string name;
+};
+
+std::atomic<bool> s_photo_command_busy{false};
+
+void ProcessPhotoCommand(void *context)
+{
+    auto *command = static_cast<PendingPhotoCommand *>(context);
+    if (command != nullptr) {
+        if (command->sync) command->manager->SyncPhotosWithServer();
+        else command->manager->SetPhotoUrl(command->url, command->name);
+        delete command;
+    }
+    s_photo_command_busy = false;
+    vTaskDelete(nullptr);
+}
+
 struct PendingMqttCommand {
     AppManager *manager;
     std::string topic;
@@ -88,6 +114,8 @@ void ProcessMqttCommand(void *context)
 
         if (cJSON_IsString(action) && strcmp(action->valuestring, "sync_wallpapers") == 0) {
             command->manager->SyncWallpapersWithServer();
+        } else if (cJSON_IsString(action) && strcmp(action->valuestring, "sync_photos") == 0) {
+            command->manager->RequestPhotosSync();
         } else if (cJSON_IsString(type) && strcmp(type->valuestring, "light") == 0 &&
                    cJSON_IsString(state)) {
             char response[128];
@@ -213,6 +241,7 @@ void ToSmartHome(lv_event_t *event) { static_cast<AppManager *>(lv_event_get_use
 void ToSettings(lv_event_t *event) { static_cast<AppManager *>(lv_event_get_user_data(event))->Launch("settings"); }
 void ToOta(lv_event_t *event) { static_cast<AppManager *>(lv_event_get_user_data(event))->Launch("ota"); }
 void ToTrackingStatus(lv_event_t *event) { static_cast<AppManager *>(lv_event_get_user_data(event))->Launch("tracking-status"); }
+void ToMyPhotos(lv_event_t *event) { static_cast<AppManager *>(lv_event_get_user_data(event))->Launch("my-photos"); }
 
 class ScreenApp : public IApp {
 public:
@@ -326,9 +355,12 @@ public:
             Button(screen_, "Settings", LV_ALIGN_CENTER, 75, 3, ToSettings, &manager_),
         };
         for (lv_obj_t *button : buttons) lv_obj_set_size(button, 136, 38);
-        lv_obj_t *tracking = Button(screen_, "Tracking Status", LV_ALIGN_CENTER, 0, 49,
+        lv_obj_t *tracking = Button(screen_, "Tracking Status", LV_ALIGN_CENTER, -75, 49,
                                     ToTrackingStatus, &manager_);
-        lv_obj_set_size(tracking, 286, 38);
+        lv_obj_set_size(tracking, 136, 38);
+        lv_obj_t *my_photos = Button(screen_, "My Photos", LV_ALIGN_CENTER, 75, 49,
+                                     ToMyPhotos, &manager_);
+        lv_obj_set_size(my_photos, 136, 38);
         lv_obj_add_event_cb(screen_, [](lv_event_t *event) {
             lv_indev_t *indev = lv_indev_get_act();
             if (indev != nullptr && lv_indev_get_gesture_dir(indev) == LV_DIR_LEFT) {
@@ -1303,6 +1335,537 @@ public:
 
 
 
+
+namespace {
+
+constexpr size_t kMaxPhotoSlots = 10;
+constexpr uint32_t kMyPhotosRotateIntervalMs = 10000;
+constexpr size_t kMaxGifFileBytes = 2 * 1024 * 1024;
+constexpr char kPhotosDir[] = "/littlefs/photos";
+
+std::atomic<int> s_active_photo_slot{0};
+
+void EnsurePhotosDirectory()
+{
+    if (mkdir(kPhotosDir, 0775) != 0 && errno != EEXIST) {
+        ESP_LOGW("photos", "Unable to create %s (errno=%d)", kPhotosDir, errno);
+    }
+}
+
+std::string PhotoSlotPath(size_t slot, bool is_gif)
+{
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%s/photo_%u.%s",
+                  kPhotosDir, static_cast<unsigned>(slot), is_gif ? "gif" : "jpg");
+    return std::string(buf);
+}
+
+bool UrlLooksLikeGif(const std::string &url, const std::string &name)
+{
+    auto ends_gif = [](const std::string &s) -> bool {
+        if (s.size() < 4) return false;
+        const size_t q = s.find('?');
+        const size_t end = (q == std::string::npos) ? s.size() : q;
+        if (end < 4) return false;
+        const char a = static_cast<char>(std::tolower(static_cast<unsigned char>(s[end - 4])));
+        const char b = static_cast<char>(std::tolower(static_cast<unsigned char>(s[end - 3])));
+        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(s[end - 2])));
+        const char d = static_cast<char>(std::tolower(static_cast<unsigned char>(s[end - 1])));
+        return a == '.' && b == 'g' && c == 'i' && d == 'f';
+    };
+    return ends_gif(url) || ends_gif(name);
+}
+
+bool FileExistsNonEmpty(const std::string &path)
+{
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && st.st_size > 0;
+}
+
+bool FindPhotoSlotFile(size_t slot, std::string &out_path, bool &out_is_gif)
+{
+    const std::string gif_path = PhotoSlotPath(slot, true);
+    if (FileExistsNonEmpty(gif_path)) {
+        out_path = gif_path;
+        out_is_gif = true;
+        return true;
+    }
+    const std::string jpg_path = PhotoSlotPath(slot, false);
+    if (FileExistsNonEmpty(jpg_path)) {
+        out_path = jpg_path;
+        out_is_gif = false;
+        return true;
+    }
+    return false;
+}
+
+std::vector<size_t> CollectAvailablePhotoSlots()
+{
+    EnsurePhotosDirectory();
+    std::vector<size_t> slots;
+    std::string path;
+    bool is_gif = false;
+    for (size_t i = 0; i < kMaxPhotoSlots; ++i) {
+        if (FindPhotoSlotFile(i, path, is_gif)) {
+            slots.push_back(i);
+        }
+    }
+    return slots;
+}
+
+} // namespace
+
+class MyPhotosApp final : public ScreenApp {
+public:
+    using ScreenApp::ScreenApp;
+    const char *Id() const override { return "my-photos"; }
+
+    void Create() override
+    {
+        EnsurePhotosDirectory();
+        screen_ = lv_obj_create(nullptr);
+        lv_obj_set_style_bg_color(screen_, lv_color_hex(0x000000), 0);
+        lv_obj_set_style_bg_opa(screen_, LV_OPA_COVER, 0);
+        lv_obj_clear_flag(screen_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scrollbar_mode(screen_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_add_flag(screen_, LV_OBJ_FLAG_CLICKABLE);
+
+        // 1. Static JPEG Image Widget (320x240)
+        img_obj_ = lv_img_create(screen_);
+        lv_obj_set_size(img_obj_, 320, 240);
+        lv_obj_align(img_obj_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_clear_flag(img_obj_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(img_obj_, LV_OBJ_FLAG_HIDDEN);
+
+        // 2. Empty State Container
+        empty_container_ = lv_obj_create(screen_);
+        lv_obj_set_size(empty_container_, 290, 170);
+        lv_obj_align(empty_container_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_bg_color(empty_container_, lv_color_hex(0x1e293b), 0);
+        lv_obj_set_style_border_color(empty_container_, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(empty_container_, 1, 0);
+        lv_obj_set_style_radius(empty_container_, 14, 0);
+        lv_obj_clear_flag(empty_container_, LV_OBJ_FLAG_SCROLLABLE);
+
+        lv_obj_t *e_icon = lv_label_create(empty_container_);
+        lv_label_set_text(e_icon, LV_SYMBOL_IMAGE);
+        lv_obj_set_style_text_font(e_icon, &lv_font_montserrat_20, 0);
+        lv_obj_set_style_text_color(e_icon, lv_color_hex(0xe879f9), 0);
+        lv_obj_align(e_icon, LV_ALIGN_TOP_MID, 0, 8);
+
+        lv_obj_t *e_title = lv_label_create(empty_container_);
+        lv_label_set_text(e_title, "My Photos");
+        lv_obj_set_style_text_font(e_title, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(e_title, lv_color_hex(0xffffff), 0);
+        lv_obj_align(e_title, LV_ALIGN_TOP_MID, 0, 40);
+
+        lv_obj_t *e_desc = lv_label_create(empty_container_);
+        lv_label_set_text(e_desc, "Upload GIFs or Photos from\nDashboard -> My Photos");
+        lv_obj_set_style_text_align(e_desc, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_color(e_desc, lv_color_hex(0x94a3b8), 0);
+        lv_obj_align(e_desc, LV_ALIGN_BOTTOM_MID, 0, -14);
+
+        // 3. Top-left Back Button
+        back_btn_ = lv_btn_create(screen_);
+        lv_obj_set_size(back_btn_, BackButtonSize(40), BackButtonSize(28));
+        lv_obj_align(back_btn_, LV_ALIGN_TOP_LEFT, 6, 6);
+        lv_obj_set_style_bg_color(back_btn_, lv_color_hex(0x0f172a), 0);
+        lv_obj_set_style_bg_opa(back_btn_, LV_OPA_80, 0);
+        lv_obj_set_style_border_color(back_btn_, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(back_btn_, 1, 0);
+        lv_obj_set_style_radius(back_btn_, 8, 0);
+        lv_obj_set_style_shadow_width(back_btn_, 0, 0);
+        lv_obj_set_style_pad_all(back_btn_, 0, 0);
+        lv_obj_add_event_cb(back_btn_, [](lv_event_t *event) {
+            auto *app = static_cast<MyPhotosApp *>(lv_event_get_user_data(event));
+            if (app != nullptr) {
+                app->manager_.CloseCurrent();
+            }
+        }, LV_EVENT_CLICKED, this);
+
+        lv_obj_t *b_lbl = lv_label_create(back_btn_);
+        lv_label_set_text(b_lbl, LV_SYMBOL_LEFT);
+        lv_obj_set_style_text_font(b_lbl, &lv_font_montserrat_16, 0);
+        lv_obj_set_style_text_color(b_lbl, lv_color_hex(0x38bdf8), 0);
+        lv_obj_align(b_lbl, LV_ALIGN_CENTER, 0, 0);
+
+        // 4. Top-right Play/Pause Auto-Rotate (10s) Button
+        rotate_btn_ = lv_btn_create(screen_);
+        lv_obj_set_size(rotate_btn_, 40, 28);
+        lv_obj_align(rotate_btn_, LV_ALIGN_TOP_RIGHT, -6, 6);
+        lv_obj_set_style_bg_color(rotate_btn_, lv_color_hex(0x0f172a), 0);
+        lv_obj_set_style_bg_opa(rotate_btn_, LV_OPA_80, 0);
+        lv_obj_set_style_border_color(rotate_btn_, lv_color_hex(0x334155), 0);
+        lv_obj_set_style_border_width(rotate_btn_, 1, 0);
+        lv_obj_set_style_radius(rotate_btn_, 8, 0);
+        lv_obj_set_style_shadow_width(rotate_btn_, 0, 0);
+        lv_obj_set_style_pad_all(rotate_btn_, 0, 0);
+        lv_obj_add_event_cb(rotate_btn_, [](lv_event_t *event) {
+            auto *app = static_cast<MyPhotosApp *>(lv_event_get_user_data(event));
+            if (app != nullptr) {
+                app->ToggleAutoRotate();
+                app->OnUserInteraction();
+            }
+        }, LV_EVENT_CLICKED, this);
+
+        rotate_lbl_ = lv_label_create(rotate_btn_);
+        lv_label_set_text(rotate_lbl_, LV_SYMBOL_PAUSE);
+        lv_obj_set_style_text_font(rotate_lbl_, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(rotate_lbl_, lv_color_hex(0x10b981), 0);
+        lv_obj_align(rotate_lbl_, LV_ALIGN_CENTER, 0, 0);
+
+        // 5. Prev / Next Edge Buttons
+        auto make_nav_btn = [this](lv_align_t align, lv_coord_t x_ofs, const char *sym, bool next) {
+            lv_obj_t *btn = lv_btn_create(screen_);
+            lv_obj_set_size(btn, 34, 44);
+            lv_obj_align(btn, align, x_ofs, 0);
+            lv_obj_set_style_bg_color(btn, lv_color_hex(0x0f172a), 0);
+            lv_obj_set_style_bg_opa(btn, LV_OPA_70, 0);
+            lv_obj_set_style_border_color(btn, lv_color_hex(0x334155), 0);
+            lv_obj_set_style_border_width(btn, 1, 0);
+            lv_obj_set_style_radius(btn, 8, 0);
+            lv_obj_set_style_shadow_width(btn, 0, 0);
+            lv_obj_set_style_pad_all(btn, 0, 0);
+            lv_obj_t *lbl = lv_label_create(btn);
+            lv_label_set_text(lbl, sym);
+            lv_obj_set_style_text_color(lbl, lv_color_hex(0xe2e8f0), 0);
+            lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 0);
+            lv_obj_add_event_cb(btn, next ? [](lv_event_t *e) {
+                auto *app = static_cast<MyPhotosApp *>(lv_event_get_user_data(e));
+                if (app != nullptr) { app->StepPhoto(1); app->OnUserInteraction(); }
+            } : [](lv_event_t *e) {
+                auto *app = static_cast<MyPhotosApp *>(lv_event_get_user_data(e));
+                if (app != nullptr) { app->StepPhoto(-1); app->OnUserInteraction(); }
+            }, LV_EVENT_CLICKED, this);
+            return btn;
+        };
+        prev_btn_ = make_nav_btn(LV_ALIGN_LEFT_MID, 6, LV_SYMBOL_LEFT, false);
+        next_btn_ = make_nav_btn(LV_ALIGN_RIGHT_MID, -6, LV_SYMBOL_RIGHT, true);
+
+        // 6. Bottom-center status badge (e.g., "1 / 4 • GIF • 10s")
+        badge_lbl_ = lv_label_create(screen_);
+        lv_label_set_text(badge_lbl_, "");
+        lv_obj_set_style_text_font(badge_lbl_, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(badge_lbl_, lv_color_hex(0xf8fafc), 0);
+        lv_obj_set_style_bg_color(badge_lbl_, lv_color_hex(0x0f172a), 0);
+        lv_obj_set_style_bg_opa(badge_lbl_, LV_OPA_80, 0);
+        lv_obj_set_style_pad_hor(badge_lbl_, 10, 0);
+        lv_obj_set_style_pad_ver(badge_lbl_, 4, 0);
+        lv_obj_set_style_radius(badge_lbl_, 10, 0);
+        lv_obj_align(badge_lbl_, LV_ALIGN_BOTTOM_MID, 0, -8);
+
+        // Swipe gestures to navigate between photos
+        lv_obj_add_event_cb(screen_, [](lv_event_t *e) {
+            auto *app = static_cast<MyPhotosApp *>(lv_event_get_user_data(e));
+            lv_indev_t *indev = lv_indev_get_act();
+            if (app != nullptr && indev != nullptr) {
+                lv_dir_t dir = lv_indev_get_gesture_dir(indev);
+                if (dir == LV_DIR_LEFT) {
+                    app->StepPhoto(1);
+                } else if (dir == LV_DIR_RIGHT) {
+                    app->StepPhoto(-1);
+                }
+            }
+        }, LV_EVENT_GESTURE, this);
+
+        // 10-second auto-rotate timer
+        auto_rotate_timer_ = lv_timer_create([](lv_timer_t *t) {
+            auto *app = static_cast<MyPhotosApp *>(t->user_data);
+            if (app != nullptr && app->auto_rotate_enabled_) {
+                app->StepPhoto(1);
+            }
+        }, kMyPhotosRotateIntervalMs, this);
+        lv_timer_pause(auto_rotate_timer_);
+    }
+
+    void Destroy() override
+    {
+        ReleaseGif();
+        if (auto_rotate_timer_ != nullptr) {
+            lv_timer_del(auto_rotate_timer_);
+            auto_rotate_timer_ = nullptr;
+        }
+        if (auto_hide_timer_ != nullptr) {
+            lv_timer_del(auto_hide_timer_);
+            auto_hide_timer_ = nullptr;
+        }
+        ScreenApp::Destroy();
+    }
+
+    void Show() override
+    {
+        ScreenApp::Show();
+        OnUserInteraction();
+        UpdateRotateButtonIcon();
+
+        const auto slots = CollectAvailablePhotoSlots();
+        if (slots.empty() && !initial_sync_attempted_ &&
+            manager_.Wifi() != nullptr && manager_.Wifi()->Connected()) {
+            initial_sync_attempted_ = true;
+            manager_.RequestPhotosSync();
+        }
+        RenderActivePhoto();
+        if (auto_rotate_timer_ != nullptr) {
+            if (auto_rotate_enabled_) {
+                lv_timer_reset(auto_rotate_timer_);
+                lv_timer_resume(auto_rotate_timer_);
+            } else {
+                lv_timer_pause(auto_rotate_timer_);
+            }
+        }
+    }
+
+    void Hide() override
+    {
+        ScreenApp::Hide();
+        if (auto_rotate_timer_ != nullptr) {
+            lv_timer_pause(auto_rotate_timer_);
+        }
+        if (auto_hide_timer_ != nullptr) {
+            lv_timer_pause(auto_hide_timer_);
+        }
+        // Release GIF decoder & PSRAM buffer whenever leaving My Photos.
+        ReleaseGif();
+    }
+
+    void OnUserInteraction() override
+    {
+        if (back_btn_ != nullptr) lv_obj_clear_flag(back_btn_, LV_OBJ_FLAG_HIDDEN);
+        if (rotate_btn_ != nullptr) lv_obj_clear_flag(rotate_btn_, LV_OBJ_FLAG_HIDDEN);
+        if (prev_btn_ != nullptr) lv_obj_clear_flag(prev_btn_, LV_OBJ_FLAG_HIDDEN);
+        if (next_btn_ != nullptr) lv_obj_clear_flag(next_btn_, LV_OBJ_FLAG_HIDDEN);
+        if (badge_lbl_ != nullptr && lv_label_get_text(badge_lbl_)[0] != '\0') {
+            lv_obj_clear_flag(badge_lbl_, LV_OBJ_FLAG_HIDDEN);
+        }
+        ResetAutoHideTimer();
+    }
+
+private:
+    void ReleaseGif()
+    {
+        if (gif_obj_ != nullptr) {
+            lv_obj_del(gif_obj_);
+            gif_obj_ = nullptr;
+        }
+        if (gif_file_buf_ != nullptr) {
+            free(gif_file_buf_);
+            gif_file_buf_ = nullptr;
+        }
+        gif_dsc_ = {};
+    }
+
+    bool LoadGifFromFile(const std::string &path)
+    {
+#if LV_USE_GIF
+        ReleaseGif();
+        FILE *fp = std::fopen(path.c_str(), "rb");
+        if (fp == nullptr) {
+            ESP_LOGW("photos", "Unable to open GIF %s", path.c_str());
+            return false;
+        }
+        std::fseek(fp, 0, SEEK_END);
+        const long file_size = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (file_size <= 14 || static_cast<size_t>(file_size) > kMaxGifFileBytes) {
+            ESP_LOGW("photos", "GIF size invalid (%ld bytes): %s", file_size, path.c_str());
+            std::fclose(fp);
+            return false;
+        }
+
+        gif_file_buf_ = static_cast<uint8_t *>(
+            heap_caps_malloc(static_cast<size_t>(file_size), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (gif_file_buf_ == nullptr) {
+            ESP_LOGE("photos", "Out of PSRAM for GIF (%ld bytes)", file_size);
+            std::fclose(fp);
+            return false;
+        }
+        const size_t nread = std::fread(gif_file_buf_, 1, static_cast<size_t>(file_size), fp);
+        std::fclose(fp);
+        if (nread != static_cast<size_t>(file_size)) {
+            ReleaseGif();
+            return false;
+        }
+
+        // LVGL's gifdec checks for "GIF89a" signature; promote GIF87a in RAM.
+        if (std::memcmp(gif_file_buf_, "GIF87a", 6) == 0) {
+            gif_file_buf_[4] = '9';
+        }
+        if (std::memcmp(gif_file_buf_, "GIF89a", 6) != 0) {
+            ESP_LOGW("photos", "Invalid GIF header in %s", path.c_str());
+            ReleaseGif();
+            return false;
+        }
+
+        gif_dsc_.header.always_zero = 0;
+        gif_dsc_.header.cf = LV_IMG_CF_RAW;
+        gif_dsc_.data_size = static_cast<uint32_t>(nread);
+        gif_dsc_.data = gif_file_buf_;
+
+        gif_obj_ = lv_gif_create(screen_);
+        if (gif_obj_ == nullptr) {
+            ReleaseGif();
+            return false;
+        }
+        lv_gif_set_src(gif_obj_, &gif_dsc_);
+        lv_obj_align(gif_obj_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_move_background(gif_obj_);
+
+        ESP_LOGI("photos", "Playing GIF %s (%u bytes)", path.c_str(), static_cast<unsigned>(nread));
+        AddSystemLog("INFO", "photos", "Playing GIF %s (%u KB)",
+                     path.c_str(), static_cast<unsigned>(nread / 1024U));
+        return true;
+#else
+        (void)path;
+        return false;
+#endif
+    }
+
+    void RenderActivePhoto()
+    {
+        const auto slots = CollectAvailablePhotoSlots();
+        if (slots.empty()) {
+            ReleaseGif();
+            if (img_obj_ != nullptr) lv_obj_add_flag(img_obj_, LV_OBJ_FLAG_HIDDEN);
+            if (empty_container_ != nullptr) lv_obj_clear_flag(empty_container_, LV_OBJ_FLAG_HIDDEN);
+            if (badge_lbl_ != nullptr) {
+                lv_label_set_text(badge_lbl_, "");
+                lv_obj_add_flag(badge_lbl_, LV_OBJ_FLAG_HIDDEN);
+            }
+            return;
+        }
+
+        size_t active_pos = 0;
+        const int requested_slot = s_active_photo_slot.load();
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (static_cast<int>(slots[i]) == requested_slot) {
+                active_pos = i;
+                break;
+            }
+        }
+        s_active_photo_slot.store(static_cast<int>(slots[active_pos]));
+
+        std::string path;
+        bool is_gif = false;
+        bool ok = false;
+        if (FindPhotoSlotFile(slots[active_pos], path, is_gif)) {
+            if (is_gif) {
+                if (img_obj_ != nullptr) lv_obj_add_flag(img_obj_, LV_OBJ_FLAG_HIDDEN);
+                ok = LoadGifFromFile(path);
+            } else {
+                ReleaseGif();
+                if (DecodeJpegFileToBuffer(path.c_str()) && s_wallpaper_buf != nullptr && img_obj_ != nullptr) {
+                    lv_img_set_src(img_obj_, &s_wallpaper_dsc);
+                    lv_obj_clear_flag(img_obj_, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_invalidate(img_obj_);
+                    ok = true;
+                }
+            }
+        }
+
+        if (ok) {
+            if (empty_container_ != nullptr) lv_obj_add_flag(empty_container_, LV_OBJ_FLAG_HIDDEN);
+            if (badge_lbl_ != nullptr) {
+                char badge[48];
+                std::snprintf(badge, sizeof(badge), "%u / %u  %s%s",
+                              static_cast<unsigned>(active_pos + 1),
+                              static_cast<unsigned>(slots.size()),
+                              is_gif ? "GIF" : "JPG",
+                              auto_rotate_enabled_ ? "  10s" : "");
+                lv_label_set_text(badge_lbl_, badge);
+            }
+        } else {
+            ReleaseGif();
+            if (img_obj_ != nullptr) lv_obj_add_flag(img_obj_, LV_OBJ_FLAG_HIDDEN);
+            if (empty_container_ != nullptr) lv_obj_clear_flag(empty_container_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    void StepPhoto(int delta)
+    {
+        const auto slots = CollectAvailablePhotoSlots();
+        if (slots.size() < 2) return;
+
+        size_t pos = 0;
+        const int cur = s_active_photo_slot.load();
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (static_cast<int>(slots[i]) == cur) {
+                pos = i;
+                break;
+            }
+        }
+        const size_t next_pos = (delta >= 0)
+            ? (pos + 1) % slots.size()
+            : (pos + slots.size() - 1) % slots.size();
+        s_active_photo_slot.store(static_cast<int>(slots[next_pos]));
+        if (auto_rotate_timer_ != nullptr && auto_rotate_enabled_) {
+            lv_timer_reset(auto_rotate_timer_);
+        }
+        RenderActivePhoto();
+    }
+
+    void ToggleAutoRotate()
+    {
+        auto_rotate_enabled_ = !auto_rotate_enabled_;
+        UpdateRotateButtonIcon();
+        if (auto_rotate_timer_ != nullptr) {
+            if (auto_rotate_enabled_) {
+                lv_timer_reset(auto_rotate_timer_);
+                lv_timer_resume(auto_rotate_timer_);
+            } else {
+                lv_timer_pause(auto_rotate_timer_);
+            }
+        }
+        RenderActivePhoto();
+    }
+
+    void UpdateRotateButtonIcon()
+    {
+        if (rotate_lbl_ == nullptr) return;
+        if (auto_rotate_enabled_) {
+            lv_label_set_text(rotate_lbl_, LV_SYMBOL_PAUSE);
+            lv_obj_set_style_text_color(rotate_lbl_, lv_color_hex(0x10b981), 0);
+        } else {
+            lv_label_set_text(rotate_lbl_, LV_SYMBOL_PLAY);
+            lv_obj_set_style_text_color(rotate_lbl_, lv_color_hex(0x38bdf8), 0);
+        }
+    }
+
+    void ResetAutoHideTimer()
+    {
+        if (auto_hide_timer_ != nullptr) {
+            lv_timer_reset(auto_hide_timer_);
+            lv_timer_resume(auto_hide_timer_);
+        } else {
+            auto_hide_timer_ = lv_timer_create([](lv_timer_t *t) {
+                auto *app = static_cast<MyPhotosApp *>(t->user_data);
+                if (app != nullptr) {
+                    if (app->back_btn_) lv_obj_add_flag(app->back_btn_, LV_OBJ_FLAG_HIDDEN);
+                    if (app->rotate_btn_) lv_obj_add_flag(app->rotate_btn_, LV_OBJ_FLAG_HIDDEN);
+                    if (app->prev_btn_) lv_obj_add_flag(app->prev_btn_, LV_OBJ_FLAG_HIDDEN);
+                    if (app->next_btn_) lv_obj_add_flag(app->next_btn_, LV_OBJ_FLAG_HIDDEN);
+                    if (app->badge_lbl_) lv_obj_add_flag(app->badge_lbl_, LV_OBJ_FLAG_HIDDEN);
+                    if (app->auto_hide_timer_) lv_timer_pause(app->auto_hide_timer_);
+                }
+            }, kControlsVisibleMs, this);
+        }
+    }
+
+    lv_obj_t *img_obj_ = nullptr;
+    lv_obj_t *gif_obj_ = nullptr;
+    uint8_t *gif_file_buf_ = nullptr;
+    lv_img_dsc_t gif_dsc_{};
+    lv_obj_t *empty_container_ = nullptr;
+    lv_obj_t *back_btn_ = nullptr;
+    lv_obj_t *rotate_btn_ = nullptr;
+    lv_obj_t *rotate_lbl_ = nullptr;
+    lv_obj_t *prev_btn_ = nullptr;
+    lv_obj_t *next_btn_ = nullptr;
+    lv_obj_t *badge_lbl_ = nullptr;
+    lv_timer_t *auto_rotate_timer_ = nullptr;
+    lv_timer_t *auto_hide_timer_ = nullptr;
+    bool auto_rotate_enabled_ = true;
+    bool initial_sync_attempted_ = false;
+};
 
 class ManchesterUnitedApp final : public ScreenApp {
 public:
@@ -2404,6 +2967,7 @@ bool AppManager::Start(ES3C28PBoard *board, WifiService *wifi, MqttService *mqtt
     static LauncherApp launcher(*this);
     static ClockApp clock(*this);
     static WallpaperApp wallpaper(*this);
+    static MyPhotosApp my_photos(*this);
     static TrackingStatusApp tracking_status(*this);
     static DashboardApp dashboard(*this);
     static SettingsApp settings(*this);
@@ -2414,6 +2978,7 @@ bool AppManager::Start(ES3C28PBoard *board, WifiService *wifi, MqttService *mqtt
     Register(&launcher);
     Register(&clock);
     Register(&wallpaper);
+    Register(&my_photos);
     Register(&tracking_status);
     Register(&dashboard);
     Register(&settings);
@@ -2573,7 +3138,7 @@ void AppManager::UpdateTrackingData(const char *resource, const char *json, bool
 
 void AppManager::ShowNextHomePage()
 {
-    static const char *pages[] = {"clock", "dashboard", "smart-home", "assistant", "tracking-status"};
+    static const char *pages[] = {"clock", "dashboard", "smart-home", "assistant", "tracking-status", "my-photos"};
     size_t current_page = 0;
     for (size_t index = 0; index < sizeof(pages) / sizeof(pages[0]); ++index) {
         if (current_ != nullptr && std::string(current_->Id()) == pages[index]) current_page = index;
@@ -2765,4 +3330,121 @@ void AppManager::SyncWallpapersWithServer()
     }
 
     RequestLaunch("wallpaper");
+}
+
+bool AppManager::RequestPhotoUrl(const std::string &url, const std::string &name)
+{
+    bool available = false;
+    if (!s_photo_command_busy.compare_exchange_strong(available, true)) return false;
+    auto *command = new PendingPhotoCommand{this, false, url, name};
+    if (xTaskCreatePinnedToCore(ProcessPhotoCommand, "photo_set", kWidgetFetchStackBytes,
+                                command, 3, nullptr, 0) != pdPASS) {
+        delete command;
+        s_photo_command_busy = false;
+        return false;
+    }
+    return true;
+}
+
+bool AppManager::RequestPhotosSync()
+{
+    bool available = false;
+    if (!s_photo_command_busy.compare_exchange_strong(available, true)) return false;
+    auto *command = new PendingPhotoCommand{this, true, "", ""};
+    if (xTaskCreatePinnedToCore(ProcessPhotoCommand, "photos_sync", kWidgetFetchStackBytes,
+                                command, 3, nullptr, 0) != pdPASS) {
+        delete command;
+        s_photo_command_busy = false;
+        return false;
+    }
+    return true;
+}
+
+void AppManager::SetPhotoUrl(const std::string &url, const std::string &name)
+{
+    if (url.empty()) return;
+    EnsurePhotosDirectory();
+    const bool is_gif = UrlLooksLikeGif(url, name);
+    const size_t slot = 0;
+    const std::string dest_path = PhotoSlotPath(slot, is_gif);
+    const std::string other_path = PhotoSlotPath(slot, !is_gif);
+    remove(other_path.c_str());
+    if (DownloadUrlToFile(url, dest_path.c_str())) {
+        s_active_photo_slot.store(static_cast<int>(slot));
+        AddSystemLog("INFO", "photos", "Downloaded %s to slot 0 (%s)",
+                     name.empty() ? "photo" : name.c_str(), is_gif ? "GIF" : "JPG");
+    }
+    RequestLaunch("my-photos");
+}
+
+void AppManager::SyncPhotosWithServer()
+{
+    EnsurePhotosDirectory();
+    if (std::strlen(CONFIG_DOMOS_AI_HTTP_BASE) == 0) {
+        AddSystemLog("WARN", "photos", "AI Gateway HTTP URL is not configured");
+        return;
+    }
+
+    const std::string list_file = std::string(kPhotosDir) + "/list.json";
+    const std::string slideshow_url = std::string(CONFIG_DOMOS_AI_HTTP_BASE) + "/api/photos/slideshow";
+    if (!DownloadUrlToFile(slideshow_url, list_file.c_str())) {
+        AddSystemLog("WARN", "photos", "Failed to download My Photos slideshow list");
+        return;
+    }
+
+    FILE *fp = std::fopen(list_file.c_str(), "rb");
+    if (fp == nullptr) return;
+    std::string body;
+    char buf[512];
+    size_t n = 0;
+    while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+        body.append(buf, n);
+    }
+    std::fclose(fp);
+
+    std::vector<std::string> server_urls;
+    cJSON *root = cJSON_Parse(body.c_str());
+    if (root != nullptr) {
+        cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+        cJSON *photos = data ? cJSON_GetObjectItemCaseSensitive(data, "photos") : nullptr;
+        if (cJSON_IsArray(photos)) {
+            cJSON *item = nullptr;
+            cJSON_ArrayForEach(item, photos) {
+                if (cJSON_IsString(item) && item->valuestring != nullptr &&
+                    server_urls.size() < kMaxPhotoSlots) {
+                    server_urls.emplace_back(item->valuestring);
+                }
+            }
+        }
+        cJSON_Delete(root);
+    }
+
+    if (server_urls.empty()) {
+        for (size_t i = 0; i < kMaxPhotoSlots; ++i) {
+            remove(PhotoSlotPath(i, true).c_str());
+            remove(PhotoSlotPath(i, false).c_str());
+        }
+        s_active_photo_slot.store(0);
+        AddSystemLog("INFO", "photos", "Server has 0 photos. Cleared local My Photos cache.");
+    } else {
+        size_t downloaded = 0;
+        for (size_t i = 0; i < server_urls.size() && i < kMaxPhotoSlots; ++i) {
+            const bool is_gif = UrlLooksLikeGif(server_urls[i], "");
+            const std::string dest_path = PhotoSlotPath(i, is_gif);
+            const std::string other_path = PhotoSlotPath(i, !is_gif);
+            remove(other_path.c_str());
+            if (DownloadUrlToFile(server_urls[i], dest_path.c_str())) {
+                downloaded++;
+            }
+        }
+        for (size_t i = server_urls.size(); i < kMaxPhotoSlots; ++i) {
+            remove(PhotoSlotPath(i, true).c_str());
+            remove(PhotoSlotPath(i, false).c_str());
+        }
+        s_active_photo_slot.store(0);
+        AddSystemLog("INFO", "photos", "Synced %u/%u photos from server",
+                     static_cast<unsigned>(downloaded), static_cast<unsigned>(server_urls.size()));
+    }
+
+    RequestLaunch("my-photos");
 }

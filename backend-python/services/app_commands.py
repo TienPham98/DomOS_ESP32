@@ -9,6 +9,7 @@ APP_CONFIRMATIONS = {
     "codex-credit": "Đã mở thông tin hạn mức Codex rồi nhé!",
     "man-utd": "Đã mở lịch thi đấu Manchester United rồi nhé!",
     "wallpaper": "Đã mở ứng dụng hình nền rồi nhé!",
+    "my-photos": "Đã mở ứng dụng My Photos rồi nhé!",
     "clock": "Đã mở ứng dụng đồng hồ rồi nhé!",
 }
 APP_ALIASES = {
@@ -16,6 +17,7 @@ APP_ALIASES = {
     "codex-credit": r"(?:codex|co dex|code x)(?: credit(?: checking)?| usage| han muc| gioi han)?|code credit(?: checking)?",
     "man-utd": r"manchester(?: united)?|man utd|mu thi dau",
     "wallpaper": r"wallpaper|hinh nen",
+    "my-photos": r"my photos?|anh cua toi|thu vien anh|album anh",
     "clock": r"clock|dong ho",
 }
 # User-defined shortcuts are complete commands, not generic football aliases.

@@ -23,6 +23,8 @@ public:
                               const std::string &mode);
     bool RequestWallpaperUrl(const std::string &url, const std::string &name = "");
     bool RequestWallpaperSync();
+    bool RequestPhotoUrl(const std::string &url, const std::string &name = "");
+    bool RequestPhotosSync();
     // Persist and display app data received over the assistant WebSocket.
     // Safe to call from the WebSocket client task.
     void UpdateTrackingData(const char *resource, const char *json, bool ok);
@@ -40,6 +42,8 @@ public:
     void TriggerNextSlide();
     void TriggerPrevSlide();
     void SyncWallpapersWithServer();
+    void SetPhotoUrl(const std::string &url, const std::string &name = "");
+    void SyncPhotosWithServer();
 
 
 

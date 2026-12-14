@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import {
   LayoutDashboard,
   Image,
+  Images,
   Cpu,
   Upload,
   ScrollText,
@@ -27,6 +28,7 @@ const sections = [
     label: "Customize",
     items: [
       { href: "/wallpaper", icon: Image, label: "Wallpaper" },
+      { href: "/photos", icon: Images, label: "My Photos" },
       { href: "/themes", icon: Zap, label: "Theme & Clock" },
     ],
   },

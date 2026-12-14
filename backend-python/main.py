@@ -55,6 +55,12 @@ class WallpaperCommandRequest(BaseModel):
     wallpaper_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,64}$")
 
 
+class PhotoCommandRequest(BaseModel):
+    device_id: str | None = None
+    action: Literal["set", "sync"] = "set"
+    photo_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,64}$")
+
+
 def _authorize_device_control(authorization: str | None) -> None:
     expected = settings.BOARD_CONTROL_AUTH_TOKEN
     if not expected:
@@ -147,6 +153,16 @@ def _wallpaper_proxy_url(request: Request, raw_url: str) -> str:
     host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
     origin = f"{scheme}://{host}".rstrip("/")
     return f"{origin}/uploads/wallpapers/{quote(filename)}"
+
+
+def _photo_proxy_url(request: Request, raw_url: str) -> str:
+    filename = Path(urlsplit(raw_url).path).name
+    if not filename:
+        return raw_url
+    scheme = request.headers.get("x-forwarded-proto", request.url.scheme).split(",", 1)[0].strip()
+    host = request.headers.get("x-forwarded-host", request.headers.get("host", request.url.netloc))
+    origin = f"{scheme}://{host}".rstrip("/")
+    return f"{origin}/uploads/photos/{quote(filename)}"
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -298,6 +314,41 @@ async def update_device_wallpaper(
     }
 
 
+@app.post("/api/device/photo")
+async def update_device_photo(
+    command: PhotoCommandRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _authorize_device_control(authorization)
+    session = await _active_device(command.device_id)
+    if command.action == "sync":
+        await _call_device_tool(session, "photos.sync", {})
+        return {"ok": True, "device_id": session.device_id, "applied": {"action": "sync"}}
+    if not command.photo_id:
+        raise HTTPException(status_code=422, detail="photo_id is required for set")
+
+    metadata_response = await _core_request("GET", f"/api/photo/{command.photo_id}")
+    if metadata_response.status_code == 404:
+        raise HTTPException(status_code=404, detail="Photo not found")
+    if not metadata_response.is_success:
+        raise HTTPException(status_code=502, detail="Unable to load photo metadata")
+    metadata = metadata_response.json().get("data", {})
+    raw_url = metadata.get("url")
+    if not isinstance(raw_url, str) or not raw_url:
+        raise HTTPException(status_code=502, detail="Photo metadata has no URL")
+    arguments = {
+        "url": _photo_proxy_url(request, raw_url),
+        "name": str(metadata.get("name") or "photo"),
+    }
+    await _call_device_tool(session, "photos.set", arguments)
+    return {
+        "ok": True,
+        "device_id": session.device_id,
+        "applied": {"action": "set", "photo_id": command.photo_id},
+    }
+
+
 @app.get("/api/v1/conversations")
 async def list_conversations(device_id: str | None = None, limit: int = 50) -> dict:
     items = await conversation_store.list_turns(device_id=device_id, limit=limit)
@@ -437,6 +488,101 @@ async def proxy_wallpaper_file(filename: str) -> Response:
         )
     except httpx.HTTPError as exc:
         logger.warning("Wallpaper file proxy failed for %s: %s", safe_name, exc)
+        return Response(status_code=502)
+
+
+@app.get("/api/photos")
+async def list_photos(request: Request) -> JSONResponse:
+    response = await _core_request("GET", "/api/photos")
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Invalid response from core backend") from exc
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if response.is_success and isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            for field in ("url", "thumbnail_url"):
+                raw_url = item.get(field)
+                if isinstance(raw_url, str) and raw_url:
+                    item[field] = _photo_proxy_url(request, raw_url)
+    return JSONResponse(content=payload, status_code=response.status_code)
+
+
+@app.post("/api/photo")
+async def upload_photo(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> Response:
+    _authorize_device_control(authorization)
+    response = await _core_request(
+        "POST",
+        "/api/photo",
+        body=await request.body(),
+        content_type=request.headers.get("content-type"),
+    )
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        media_type=response.headers.get("content-type", "application/json"),
+    )
+
+
+@app.delete("/api/photo/{photo_id}")
+async def delete_photo(
+    photo_id: str,
+    authorization: str | None = Header(default=None),
+) -> Response:
+    _authorize_device_control(authorization)
+    if not photo_id or len(photo_id) > 64 or not photo_id.replace("-", "").isalnum():
+        raise HTTPException(status_code=400, detail="Invalid photo id")
+    response = await _core_request("DELETE", f"/api/photo/{photo_id}")
+    return Response(
+        content=response.content,
+        status_code=response.status_code,
+        media_type=response.headers.get("content-type", "application/json"),
+    )
+
+
+@app.get("/api/photos/slideshow")
+async def proxy_photos_slideshow(request: Request) -> JSONResponse:
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{settings.CORE_BACKEND_URL.rstrip('/')}/api/photos/slideshow",
+                timeout=5.0,
+            )
+        data = response.json()
+        photos = data.get("data", {}).get("photos", [])
+        data.get("data", {})["photos"] = [
+            _photo_proxy_url(request, url) for url in photos
+        ]
+        return JSONResponse(content=data, status_code=response.status_code)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Photo slideshow proxy failed: %s", exc)
+        return JSONResponse(content={"error": str(exc)}, status_code=502)
+
+
+@app.get("/uploads/photos/{filename}")
+async def proxy_photo_file(filename: str) -> Response:
+    safe_name = Path(filename).name
+    if safe_name != filename:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    default_media = "image/gif" if safe_name.lower().endswith(".gif") else "image/jpeg"
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{settings.CORE_BACKEND_URL.rstrip('/')}/uploads/photos/{safe_name}",
+                timeout=15.0,
+            )
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type", default_media),
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("Photo file proxy failed for %s: %s", safe_name, exc)
         return Response(status_code=502)
 
 

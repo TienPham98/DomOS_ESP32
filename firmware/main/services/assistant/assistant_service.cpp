@@ -783,6 +783,28 @@ void AssistantService::HandleMcp(const char *json)
                 cJSON_AddObjectToObject(wallpaper_sync_schema, "properties");
                 cJSON_AddItemToArray(tools, wallpaper_sync_tool);
 
+                cJSON *photo_tool = cJSON_CreateObject();
+                cJSON_AddStringToObject(photo_tool, "name", "photos.set");
+                cJSON_AddStringToObject(photo_tool, "description", "Download and display a photo or animated GIF in My Photos");
+                cJSON *photo_schema = cJSON_AddObjectToObject(photo_tool, "inputSchema");
+                cJSON_AddStringToObject(photo_schema, "type", "object");
+                cJSON *photo_properties = cJSON_AddObjectToObject(photo_schema, "properties");
+                cJSON *photo_url = cJSON_AddObjectToObject(photo_properties, "url");
+                cJSON_AddStringToObject(photo_url, "type", "string");
+                cJSON *photo_name = cJSON_AddObjectToObject(photo_properties, "name");
+                cJSON_AddStringToObject(photo_name, "type", "string");
+                cJSON *photo_required = cJSON_AddArrayToObject(photo_schema, "required");
+                cJSON_AddItemToArray(photo_required, cJSON_CreateString("url"));
+                cJSON_AddItemToArray(tools, photo_tool);
+
+                cJSON *photo_sync_tool = cJSON_CreateObject();
+                cJSON_AddStringToObject(photo_sync_tool, "name", "photos.sync");
+                cJSON_AddStringToObject(photo_sync_tool, "description", "Sync My Photos library from the cloud gateway");
+                cJSON *photo_sync_schema = cJSON_AddObjectToObject(photo_sync_tool, "inputSchema");
+                cJSON_AddStringToObject(photo_sync_schema, "type", "object");
+                cJSON_AddObjectToObject(photo_sync_schema, "properties");
+                cJSON_AddItemToArray(tools, photo_sync_tool);
+
                 cJSON *launch_tool = cJSON_CreateObject();
                 cJSON_AddStringToObject(launch_tool, "name", "app.launch");
                 cJSON_AddStringToObject(launch_tool, "description", "Open a DomOS application");
@@ -793,6 +815,7 @@ void AssistantService::HandleMcp(const char *json)
                 cJSON_AddStringToObject(app_name, "type", "string");
                 cJSON *app_enum = cJSON_AddArrayToObject(app_name, "enum");
                 cJSON_AddItemToArray(app_enum, cJSON_CreateString("wallpaper"));
+                cJSON_AddItemToArray(app_enum, cJSON_CreateString("my-photos"));
                 cJSON_AddItemToArray(app_enum, cJSON_CreateString("clock"));
                 cJSON_AddItemToArray(app_enum, cJSON_CreateString("tracking-status"));
                 cJSON_AddItemToArray(app_enum, cJSON_CreateString("man-utd"));
@@ -923,10 +946,34 @@ void AssistantService::HandleMcp(const char *json)
                     } else {
                         SendMcpResult(req_id, "wallpaper sync queued");
                     }
+                } else if (strcmp(name, "photos.set") == 0) {
+                    cJSON *url_j = args ? cJSON_GetObjectItemCaseSensitive(args, "url") : nullptr;
+                    cJSON *name_j = args ? cJSON_GetObjectItemCaseSensitive(args, "name") : nullptr;
+                    const char *url = cJSON_IsString(url_j) ? url_j->valuestring : "";
+                    const char *photo_name = cJSON_IsString(name_j) ? name_j->valuestring : "";
+                    const bool valid_url = (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0);
+                    if (!valid_url || strlen(url) > 512 || strlen(photo_name) > 96) {
+                        SendMcpResult(req_id, "photo URL must be a valid HTTP/HTTPS URL", true);
+                    } else if (apps_ == nullptr) {
+                        SendMcpResult(req_id, "app manager is not ready", true);
+                    } else if (!apps_->RequestPhotoUrl(url, photo_name)) {
+                        SendMcpResult(req_id, "photo worker is busy", true);
+                    } else {
+                        SendMcpResult(req_id, "photo download queued");
+                    }
+                } else if (strcmp(name, "photos.sync") == 0) {
+                    if (apps_ == nullptr) {
+                        SendMcpResult(req_id, "app manager is not ready", true);
+                    } else if (!apps_->RequestPhotosSync()) {
+                        SendMcpResult(req_id, "photo worker is busy", true);
+                    } else {
+                        SendMcpResult(req_id, "photos sync queued");
+                    }
                 } else if (strcmp(name, "app.launch") == 0) {
                     cJSON *app_j = args ? cJSON_GetObjectItemCaseSensitive(args, "app") : nullptr;
                     const char *app = cJSON_IsString(app_j) ? app_j->valuestring : "";
-                    if (strcmp(app, "wallpaper") != 0 && strcmp(app, "clock") != 0 &&
+                    if (strcmp(app, "wallpaper") != 0 && strcmp(app, "my-photos") != 0 &&
+                        strcmp(app, "clock") != 0 &&
                         strcmp(app, "tracking-status") != 0 &&
                         strcmp(app, "man-utd") != 0 && strcmp(app, "codex-credit") != 0) {
                         SendMcpResult(req_id, "unsupported app", true);

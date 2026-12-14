@@ -56,6 +56,7 @@ export async function POST(request: Request) {
     settings: "/api/device/settings",
     clock: "/api/device/clock",
     wallpaper: "/api/device/wallpaper",
+    photo: "/api/device/photo",
   };
   const path = paths[command];
   if (!path) {
