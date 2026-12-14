@@ -87,39 +87,17 @@ fn main() -> anyhow::Result<()> {
     // 5. Load cached photos & wallpapers from internal 5 MB Flash IMMEDIATELY (<50ms)
     let (mut photos, mut wallpapers) = load_cache();
 
-    // 6. Initialize Wi-Fi Station manager & attempt saved NVS credentials ("wifi_cfg")
+    // 6. Start Wi-Fi Station asynchronously (returns in ~5ms so cached GIFs play INSTANTLY!)
     if photos.is_empty() {
         display.draw_status_card("DomOS (Rust)", "Connecting Wi-Fi...");
     }
     let mut wifi = WifiManager::new(peripherals.modem, sysloop, nvs)?;
-    let mut wifi_ok = wifi.connect_saved();
+    wifi.start_connect_saved();
 
-    // 7. Connect Voice Protocol v3 + MCP WebSocket channel
     let (cmd_tx, cmd_rx) = mpsc::channel::<DeviceCommand>();
-    let mut ws_client = if wifi_ok {
-        connect_voice_ws(cmd_tx.clone()).ok()
-    } else {
-        None
-    };
-
-    // 8. Incremental Cloud Sync (only downloads if web library changed, then persists to Flash!)
-    if wifi_ok {
-        if photos.is_empty() {
-            display.draw_status_card("My Photos (Rust)", "Downloading GIFs to Flash...");
-        }
-        let mut cache_dirty = false;
-        if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
-            photos = new_p;
-            cache_dirty = true;
-        }
-        if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
-            wallpapers = new_w;
-            cache_dirty = true;
-        }
-        if cache_dirty {
-            save_cache(&photos, &wallpapers);
-        }
-    }
+    let (bg_tx, bg_rx) = mpsc::channel::<(Vec<CachedPhoto>, Vec<CachedPhoto>)>();
+    let mut ws_client = None;
+    let mut bg_sync_started = false;
 
     // Default boot app is My Photos (as requested by user).
     let mut current_app = AppId::MyPhotos;
@@ -137,7 +115,51 @@ fn main() -> anyhow::Result<()> {
     let mut last_clock_tick = Instant::now();
 
     loop {
-        wifi_ok = wifi.is_connected();
+        let wifi_ok = wifi.poll_connected();
+
+        // Once async Wi-Fi connects, launch one-time background cloud diff sync without blocking GIFs!
+        if wifi_ok && !bg_sync_started {
+            bg_sync_started = true;
+            ws_client = connect_voice_ws(cmd_tx.clone()).ok();
+            let cur_p = photos.clone();
+            let cur_w = wallpapers.clone();
+            let tx = bg_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("cloud_sync".into())
+                .stack_size(12288)
+                .spawn(move || {
+                    let mut dirty = false;
+                    let final_p = match sync_photos_incremental(&cur_p) {
+                        Ok(Some(v)) => {
+                            dirty = true;
+                            v
+                        }
+                        _ => cur_p,
+                    };
+                    let final_w = match sync_wallpapers_incremental(&cur_w) {
+                        Ok(Some(v)) => {
+                            dirty = true;
+                            v
+                        }
+                        _ => cur_w,
+                    };
+                    if dirty {
+                        save_cache(&final_p, &final_w);
+                        let _ = tx.send((final_p, final_w));
+                    }
+                });
+        }
+
+        // Apply updated photos/wallpapers from background sync thread seamlessly
+        while let Ok((new_p, new_w)) = bg_rx.try_recv() {
+            photos = new_p;
+            wallpapers = new_w;
+            if active_photo_idx >= photos.len() {
+                active_photo_idx = 0;
+            }
+            photo_just_changed = true;
+            ui_dirty = true;
+        }
 
         // Process incoming MCP / Voice Gateway commands
         while let Ok(cmd) = cmd_rx.try_recv() {

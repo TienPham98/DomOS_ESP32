@@ -229,6 +229,60 @@ impl<'d> WifiManager<'d> {
         self.connect_to(&ssid, &pass, false)
     }
 
+    /// Start connecting to saved NVS Wi-Fi credentials asynchronously (returns in ~5ms).
+    pub fn start_connect_saved(&mut self) {
+        let (ssid, password) = self.load_saved();
+        if ssid.is_empty() {
+            return;
+        }
+        self.connected = false;
+        self.current_ssid = ssid.clone();
+        self.current_ip = "--".to_string();
+        log::info!(
+            "Async Wi-Fi connect started: '{}' (password_len={})",
+            ssid,
+            password.len()
+        );
+        let _ = self.wifi.disconnect();
+        configure_ip_for_ssid(self.wifi.sta_netif().handle(), &ssid);
+        let auth = if password.is_empty() {
+            AuthMethod::None
+        } else {
+            AuthMethod::WPA2Personal
+        };
+        let cfg = Configuration::Client(ClientConfiguration {
+            ssid: ssid.as_str().try_into().unwrap_or_default(),
+            password: password.as_str().try_into().unwrap_or_default(),
+            auth_method: auth,
+            ..Default::default()
+        });
+        if self.wifi.set_configuration(&cfg).is_ok() {
+            let _ = self.wifi.connect();
+        }
+    }
+
+    /// Non-blocking poll to refresh `connected` and `current_ip` once DHCP finishes.
+    pub fn poll_connected(&mut self) -> bool {
+        if self.wifi.is_connected().unwrap_or(false) {
+            if let Ok(ip_info) = self.wifi.sta_netif().get_ip_info() {
+                if !ip_info.ip.is_unspecified() {
+                    if !self.connected {
+                        self.current_ip = ip_info.ip.to_string();
+                        self.connected = true;
+                        log::info!(
+                            "Wi-Fi connected (async)! SSID='{}' IP={}",
+                            self.current_ssid,
+                            self.current_ip
+                        );
+                    }
+                    return true;
+                }
+            }
+        }
+        self.connected = false;
+        false
+    }
+
     pub fn is_connected(&self) -> bool {
         self.connected && self.wifi.is_connected().unwrap_or(false)
     }

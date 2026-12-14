@@ -23,9 +23,9 @@ pub struct CachedPhoto {
 
 pub fn http_get_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     let cfg = HttpConfig {
-        timeout: Some(std::time::Duration::from_secs(15)),
+        timeout: Some(std::time::Duration::from_secs(20)),
         crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
-        buffer_size: Some(2048),
+        buffer_size: Some(16384),
         buffer_size_tx: Some(1024),
         ..Default::default()
     };
@@ -38,7 +38,7 @@ pub fn http_get_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     }
 
     let mut out = Vec::new();
-    let mut chunk = [0u8; 2048];
+    let mut chunk = vec![0u8; 8192];
     loop {
         let n = conn.read(&mut chunk)?;
         if n == 0 {
