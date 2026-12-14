@@ -3,17 +3,26 @@ mod board;
 mod services;
 
 use apps::my_photos::{MyPhotosApp, AUTO_ROTATE_INTERVAL};
-use board::display::BoardDisplay;
+use apps::ui::{
+    render_assistant, render_clock, render_launcher, render_my_photos_empty, render_settings,
+    render_smart_home, render_tracking, render_wallpaper_empty, render_wifi_setup, touch_clock,
+    touch_launcher, touch_my_photos_empty, touch_settings, touch_simple_app, touch_smart_home,
+    touch_wifi_setup, UiAction, UiContext, WifiSetupUi, WifiView,
+};
+use board::display::{BoardDisplay, FramebufferCanvas};
 use board::es8311::Es8311;
 use board::ft6336::read_touch;
+use domos_protocol::AppId;
 use esp_idf_hal::gpio::PinDriver;
 use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_hal::peripherals::Peripherals;
 use esp_idf_hal::units::FromValueType;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use services::photo_sync::{http_get_bytes, sync_photos_from_gateway, CachedPhoto};
-use services::wifi::connect_wifi;
+use services::photo_sync::{
+    http_get_bytes, sync_photos_from_gateway, sync_wallpapers_from_gateway, CachedPhoto,
+};
+use services::wifi::WifiManager;
 use services::ws_voice::{connect_voice_ws, DeviceCommand};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -23,6 +32,7 @@ fn main() -> anyhow::Result<()> {
     esp_idf_svc::log::EspLogger::initialize_default();
 
     log::info!("DomOS Firmware (Rust) booting on ES3C28P (ESP32-S3)...");
+    let boot_time = Instant::now();
 
     let peripherals = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
@@ -42,9 +52,16 @@ fn main() -> anyhow::Result<()> {
         peripherals.pins.gpio46,
         peripherals.pins.gpio45,
     )?;
-    display.draw_status_card("DomOS My Photos (Rust)", "Connecting Wi-Fi...");
+    display.draw_status_card("DomOS (Rust)", "Initializing Touch & Audio...");
 
-    // 3. Initialize I2C0 (SDA=16, SCL=15 @ 400kHz) for FT6336G Touch + ES8311 Audio Codec
+    // 3. Hardware reset FT6336G touch controller (GPIO18 LOW 10ms -> HIGH 50ms)
+    let mut touch_rst = PinDriver::output(peripherals.pins.gpio18)?;
+    touch_rst.set_low()?;
+    std::thread::sleep(Duration::from_millis(10));
+    touch_rst.set_high()?;
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 4. Initialize I2C0 (SDA=16, SCL=15 @ 400kHz) for FT6336G Touch + ES8311 Audio Codec
     let i2c_cfg = I2cConfig::new().baudrate(400u32.kHz().into());
     let mut i2c = I2cDriver::new(
         peripherals.i2c0,
@@ -57,150 +74,384 @@ fn main() -> anyhow::Result<()> {
         log::warn!("ES8311 init warning: {e}");
     }
 
-    // 4. Connect Wi-Fi using saved NVS credentials ("wifi_cfg")
-    let _wifi = match connect_wifi(peripherals.modem, sysloop, nvs) {
-        Ok(w) => {
-            display.draw_status_card("My Photos (Rust)", "Syncing GIFs from Cloud...");
-            Some(w)
-        }
-        Err(e) => {
-            log::error!("Wi-Fi failed: {e}");
-            display.draw_status_card("Wi-Fi Disconnected", "Check NVS wifi_cfg");
-            None
-        }
-    };
+    // 5. Initialize Wi-Fi Station manager & attempt saved NVS credentials ("wifi_cfg")
+    display.draw_status_card("DomOS (Rust)", "Connecting Wi-Fi...");
+    let mut wifi = WifiManager::new(peripherals.modem, sysloop, nvs)?;
+    let mut wifi_ok = wifi.connect_saved();
 
-    // 5. Connect Voice Protocol v3 + MCP WebSocket channel
+    // 6. Connect Voice Protocol v3 + MCP WebSocket channel
     let (cmd_tx, cmd_rx) = mpsc::channel::<DeviceCommand>();
-    let _ws = match connect_voice_ws(cmd_tx) {
-        Ok(ws) => Some(ws),
-        Err(e) => {
-            log::warn!("Voice WS connect failed (continuing offline): {e}");
-            None
-        }
+    let mut ws_client = if wifi_ok {
+        connect_voice_ws(cmd_tx.clone()).ok()
+    } else {
+        None
     };
 
-    // 6. Initial sync of My Photos from Cloud Gateway
-    let mut photos: Vec<CachedPhoto> = sync_photos_from_gateway().unwrap_or_default();
-    if photos.is_empty() {
-        display.draw_status_card("My Photos (Rust)", "Upload GIFs at nhattien.xyz/photos");
+    // 7. Initial sync of My Photos & Wallpapers from Cloud Gateway
+    let mut photos: Vec<CachedPhoto> = Vec::new();
+    let mut wallpapers: Vec<CachedPhoto> = Vec::new();
+    if wifi_ok {
+        display.draw_status_card("My Photos (Rust)", "Syncing GIFs from Cloud...");
+        photos = sync_photos_from_gateway().unwrap_or_default();
+        wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
     }
 
-    // 320x240 RGB565 framebuffer (153.6 KB, allocated in 8MB Octal PSRAM)
-    let mut framebuffer = vec![0u16; 320 * 240];
-    let mut active_idx: usize = 0;
+    // Default boot app is My Photos (as requested by user).
+    let mut current_app = AppId::MyPhotos;
+    let mut wifi_ui = WifiSetupUi::new();
+    let mut canvas = FramebufferCanvas::new();
+    let mut active_photo_idx: usize = 0;
+    let mut active_wp_idx: usize = 0;
     let mut auto_rotate = true;
+    let mut volume: u8 = 80;
+    let mut smart_states = [false; 4];
+    let mut ui_dirty = true;
     let mut last_switch = Instant::now();
     let mut last_touch = Instant::now();
+    let mut last_cloud_sync = Instant::now();
+    let mut last_clock_tick = Instant::now();
+    const CLOUD_RESYNC_INTERVAL: Duration = Duration::from_secs(45);
 
     loop {
-        // Handle incoming remote MCP commands (photos.sync / photos.set)
+        wifi_ok = wifi.is_connected();
+
+        // Periodically refresh photos from Cloud when Wi-Fi is up
+        if wifi_ok && last_cloud_sync.elapsed() >= CLOUD_RESYNC_INTERVAL {
+            last_cloud_sync = Instant::now();
+            if let Ok(new_list) = sync_photos_from_gateway() {
+                if !new_list.is_empty() && new_list.len() != photos.len() {
+                    photos = new_list;
+                    active_photo_idx = 0;
+                    last_switch = Instant::now();
+                    ui_dirty = true;
+                }
+            }
+        }
+
+        // Process incoming MCP / Voice Gateway commands
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 DeviceCommand::SyncPhotos => {
                     display.draw_status_card("My Photos", "Syncing library...");
                     if let Ok(new_list) = sync_photos_from_gateway() {
                         photos = new_list;
-                        active_idx = 0;
+                        active_photo_idx = 0;
                         last_switch = Instant::now();
                     }
+                    ui_dirty = true;
                 }
                 DeviceCommand::SetPhoto { url } => {
                     if let Ok(bytes) = http_get_bytes(&url) {
                         let is_gif = url.to_ascii_lowercase().contains(".gif")
                             || (bytes.len() >= 6 && &bytes[..6] == b"GIF89a");
                         photos.insert(0, CachedPhoto { url, is_gif, bytes });
-                        active_idx = 0;
+                        active_photo_idx = 0;
                         last_switch = Instant::now();
+                        current_app = AppId::MyPhotos;
+                        ui_dirty = true;
                     }
                 }
                 DeviceCommand::LaunchApp(app) => {
-                    log::info!("MCP LaunchApp requested: {}", app.as_str());
+                    log::info!("MCP LaunchApp: {}", app.as_str());
+                    current_app = app;
+                    ui_dirty = true;
                 }
             }
         }
 
-        if photos.is_empty() {
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-
-        if active_idx >= photos.len() {
-            active_idx = 0;
-        }
-
-        let current = &photos[active_idx];
-        if current.is_gif {
-            let mut interrupted = false;
-            let _ = MyPhotosApp::play_gif_once(&current.bytes, &mut framebuffer, |fb, delay_ms| {
-                display.blit_rgb565(fb);
-                let frame_deadline = Instant::now() + Duration::from_millis(delay_ms);
-                while Instant::now() < frame_deadline {
-                    if cmd_rx.try_recv().is_ok() {
-                        interrupted = true;
-                        return false;
-                    }
-                    if last_touch.elapsed() > Duration::from_millis(350) {
-                        if let Some(pt) = read_touch(&mut i2c) {
-                            last_touch = Instant::now();
-                            if pt.x > 240 && pt.y < 60 {
-                                auto_rotate = !auto_rotate;
-                                log::info!("My Photos auto-rotate: {auto_rotate}");
-                            } else if pt.x < 100 && photos.len() > 1 {
-                                active_idx = (active_idx + photos.len() - 1) % photos.len();
-                                last_switch = Instant::now();
-                                interrupted = true;
-                                return false;
-                            } else if pt.x > 220 && photos.len() > 1 {
-                                active_idx = (active_idx + 1) % photos.len();
+        // Fullscreen My Photos player when photos are available
+        if current_app == AppId::MyPhotos && !photos.is_empty() {
+            if active_photo_idx >= photos.len() {
+                active_photo_idx = 0;
+            }
+            let current = &photos[active_photo_idx];
+            if current.is_gif {
+                let mut interrupted = false;
+                let _ = MyPhotosApp::play_gif_once(
+                    &current.bytes,
+                    &mut canvas.pixels,
+                    |fb, delay_ms| {
+                        display.blit_rgb565(fb);
+                        let frame_deadline = Instant::now() + Duration::from_millis(delay_ms);
+                        while Instant::now() < frame_deadline {
+                            if last_touch.elapsed() > Duration::from_millis(320) {
+                                if let Some(pt) = read_touch(&mut i2c) {
+                                    last_touch = Instant::now();
+                                    log::info!("Touch(Photos): ({}, {})", pt.x, pt.y);
+                                    if (pt.x < 80 && pt.y > 180)
+                                        || (pt.x >= 90 && pt.x <= 230 && pt.y >= 70 && pt.y <= 170)
+                                    {
+                                        current_app = AppId::Launcher;
+                                        ui_dirty = true;
+                                        interrupted = true;
+                                        return false;
+                                    } else if pt.x > 240 && pt.y < 60 {
+                                        auto_rotate = !auto_rotate;
+                                        log::info!("My Photos auto-rotate: {auto_rotate}");
+                                    } else if pt.x < 85 && photos.len() > 1 {
+                                        active_photo_idx =
+                                            (active_photo_idx + photos.len() - 1) % photos.len();
+                                        last_switch = Instant::now();
+                                        interrupted = true;
+                                        return false;
+                                    } else if pt.x > 235 && photos.len() > 1 {
+                                        active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                        last_switch = Instant::now();
+                                        interrupted = true;
+                                        return false;
+                                    }
+                                }
+                            }
+                            if auto_rotate
+                                && photos.len() > 1
+                                && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
+                            {
+                                active_photo_idx = (active_photo_idx + 1) % photos.len();
                                 last_switch = Instant::now();
                                 interrupted = true;
                                 return false;
                             }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        true
+                    },
+                );
+                if !interrupted
+                    && auto_rotate
+                    && photos.len() > 1
+                    && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
+                {
+                    active_photo_idx = (active_photo_idx + 1) % photos.len();
+                    last_switch = Instant::now();
+                }
+            } else {
+                if MyPhotosApp::decode_jpeg_rgb565(&current.bytes, &mut canvas.pixels).is_ok() {
+                    display.blit_rgb565(&canvas.pixels);
+                }
+                let wait_until = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < wait_until {
+                    if last_touch.elapsed() > Duration::from_millis(320) {
+                        if let Some(pt) = read_touch(&mut i2c) {
+                            last_touch = Instant::now();
+                            if (pt.x < 80 && pt.y > 180)
+                                || (pt.x >= 90 && pt.x <= 230 && pt.y >= 70 && pt.y <= 170)
+                            {
+                                current_app = AppId::Launcher;
+                                ui_dirty = true;
+                                break;
+                            } else if pt.x > 240 && pt.y < 60 {
+                                auto_rotate = !auto_rotate;
+                            } else if pt.x < 85 && photos.len() > 1 {
+                                active_photo_idx =
+                                    (active_photo_idx + photos.len() - 1) % photos.len();
+                                last_switch = Instant::now();
+                                break;
+                            } else if pt.x > 235 && photos.len() > 1 {
+                                active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                last_switch = Instant::now();
+                                break;
+                            }
                         }
                     }
-                    if auto_rotate && photos.len() > 1 && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL {
-                        active_idx = (active_idx + 1) % photos.len();
-                        last_switch = Instant::now();
-                        interrupted = true;
-                        return false;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                true
-            });
-            if !interrupted && auto_rotate && photos.len() > 1 && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL {
-                active_idx = (active_idx + 1) % photos.len();
-                last_switch = Instant::now();
+                if current_app == AppId::MyPhotos
+                    && auto_rotate
+                    && photos.len() > 1
+                    && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
+                {
+                    active_photo_idx = (active_photo_idx + 1) % photos.len();
+                    last_switch = Instant::now();
+                }
             }
-        } else {
-            if MyPhotosApp::decode_jpeg_rgb565(&current.bytes, &mut framebuffer).is_ok() {
-                display.blit_rgb565(&framebuffer);
+            continue;
+        }
+
+        // Fullscreen Wallpaper viewer when wallpapers are cached
+        if current_app == AppId::Wallpaper && !wallpapers.is_empty() {
+            if ui_dirty {
+                if active_wp_idx >= wallpapers.len() {
+                    active_wp_idx = 0;
+                }
+                if MyPhotosApp::decode_jpeg_rgb565(
+                    &wallpapers[active_wp_idx].bytes,
+                    &mut canvas.pixels,
+                )
+                .is_ok()
+                {
+                    display.blit_rgb565(&canvas.pixels);
+                }
+                ui_dirty = false;
             }
-            let wait_until = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < wait_until {
-                if last_touch.elapsed() > Duration::from_millis(350) {
-                    if let Some(pt) = read_touch(&mut i2c) {
-                        last_touch = Instant::now();
-                        if pt.x > 240 && pt.y < 60 {
-                            auto_rotate = !auto_rotate;
-                        } else if pt.x < 100 && photos.len() > 1 {
-                            active_idx = (active_idx + photos.len() - 1) % photos.len();
-                            last_switch = Instant::now();
-                            break;
-                        } else if pt.x > 220 && photos.len() > 1 {
-                            active_idx = (active_idx + 1) % photos.len();
-                            last_switch = Instant::now();
-                            break;
+            if last_touch.elapsed() > Duration::from_millis(320) {
+                if let Some(pt) = read_touch(&mut i2c) {
+                    last_touch = Instant::now();
+                    if pt.x < 85 && pt.y < 180 && wallpapers.len() > 1 {
+                        active_wp_idx = (active_wp_idx + wallpapers.len() - 1) % wallpapers.len();
+                        ui_dirty = true;
+                    } else if pt.x > 235 && wallpapers.len() > 1 {
+                        active_wp_idx = (active_wp_idx + 1) % wallpapers.len();
+                        ui_dirty = true;
+                    } else {
+                        current_app = AppId::Launcher;
+                        ui_dirty = true;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+
+        // Clock 1-second redraw tick
+        if current_app == AppId::Clock && last_clock_tick.elapsed() >= Duration::from_secs(1) {
+            last_clock_tick = Instant::now();
+            ui_dirty = true;
+        }
+
+        // Render active UI screen
+        if ui_dirty {
+            let ctx = UiContext {
+                wifi_connected: wifi_ok,
+                wifi_ssid: wifi.ssid(),
+                wifi_ip: wifi.ip(),
+                ws_connected: ws_client.is_some(),
+                photo_count: photos.len(),
+                wallpaper_count: wallpapers.len(),
+                auto_rotate,
+                volume,
+                uptime_secs: boot_time.elapsed().as_secs(),
+                smart_states,
+            };
+            match current_app {
+                AppId::Launcher => render_launcher(&mut canvas, &ctx),
+                AppId::MyPhotos => render_my_photos_empty(&mut canvas, &ctx),
+                AppId::WifiSetup => render_wifi_setup(&mut canvas, &wifi_ui, &ctx),
+                AppId::Clock => render_clock(&mut canvas, &ctx),
+                AppId::Settings => render_settings(&mut canvas, &ctx),
+                AppId::SmartHome => render_smart_home(&mut canvas, &ctx),
+                AppId::Assistant => render_assistant(&mut canvas, &ctx),
+                AppId::TrackingStatus => render_tracking(&mut canvas, &ctx),
+                AppId::Wallpaper => render_wallpaper_empty(&mut canvas, &ctx),
+                _ => render_launcher(&mut canvas, &ctx),
+            }
+            display.blit_rgb565(&canvas.pixels);
+            ui_dirty = false;
+        }
+
+        // Poll FT6336G touch and dispatch UI action
+        if last_touch.elapsed() > Duration::from_millis(220) {
+            if let Some(pt) = read_touch(&mut i2c) {
+                last_touch = Instant::now();
+                log::info!("Touch({}): ({}, {})", current_app.as_str(), pt.x, pt.y);
+                let action = match current_app {
+                    AppId::Launcher => touch_launcher(pt.x, pt.y),
+                    AppId::MyPhotos => touch_my_photos_empty(pt.x, pt.y, wifi_ok),
+                    AppId::WifiSetup => touch_wifi_setup(pt.x, pt.y, &mut wifi_ui),
+                    AppId::Clock => touch_clock(pt.x, pt.y),
+                    AppId::Settings => touch_settings(pt.x, pt.y),
+                    AppId::SmartHome => touch_smart_home(pt.x, pt.y),
+                    AppId::Assistant => touch_simple_app(pt.x, pt.y, false),
+                    AppId::TrackingStatus | AppId::Wallpaper => touch_simple_app(pt.x, pt.y, true),
+                    _ => UiAction::Launch(AppId::Launcher),
+                };
+
+                match action {
+                    UiAction::None => {}
+                    UiAction::Redraw => {
+                        ui_dirty = true;
+                    }
+                    UiAction::Launch(next) => {
+                        current_app = next;
+                        if next == AppId::WifiSetup {
+                            wifi_ui.view = WifiView::List;
+                            if wifi_ui.aps.is_empty() {
+                                display.draw_status_card("Wi-Fi Setup", "Scanning networks...");
+                                wifi_ui.aps = wifi.scan_networks();
+                                wifi_ui.page = 0;
+                                wifi_ui.status = format!("Found {} networks", wifi_ui.aps.len());
+                            }
                         }
+                        ui_dirty = true;
+                    }
+                    UiAction::WifiScan => {
+                        display.draw_status_card("Wi-Fi Setup", "Scanning nearby APs...");
+                        wifi_ui.aps = wifi.scan_networks();
+                        wifi_ui.page = 0;
+                        wifi_ui.status = format!("Found {} networks", wifi_ui.aps.len());
+                        ui_dirty = true;
+                    }
+                    UiAction::WifiConnect { ssid, password } => {
+                        display.draw_status_card("Connecting Wi-Fi...", &ssid);
+                        if wifi.connect_to(&ssid, &password, true) {
+                            wifi_ui.view = WifiView::List;
+                            wifi_ui.status = format!("Connected: {} ({})", ssid, wifi.ip());
+                            ws_client = connect_voice_ws(cmd_tx.clone()).ok();
+                            display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
+                            photos = sync_photos_from_gateway().unwrap_or_default();
+                            wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                            active_photo_idx = 0;
+                            last_switch = Instant::now();
+                            last_cloud_sync = Instant::now();
+                            current_app = AppId::MyPhotos;
+                        } else {
+                            wifi_ui.status = format!("Failed to connect '{}'", ssid);
+                            wifi_ui.view = WifiView::List;
+                        }
+                        ui_dirty = true;
+                    }
+                    UiAction::WifiReconnectSaved => {
+                        display.draw_status_card("Wi-Fi Setup", "Connecting saved Wi-Fi...");
+                        if wifi.connect_saved() {
+                            wifi_ui.status = format!("Connected: {} ({})", wifi.ssid(), wifi.ip());
+                            ws_client = connect_voice_ws(cmd_tx.clone()).ok();
+                            display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
+                            photos = sync_photos_from_gateway().unwrap_or_default();
+                            wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                            active_photo_idx = 0;
+                            last_switch = Instant::now();
+                            current_app = AppId::MyPhotos;
+                        } else {
+                            wifi_ui.status = "Saved Wi-Fi failed".to_string();
+                        }
+                        ui_dirty = true;
+                    }
+                    UiAction::SyncCloud => {
+                        if wifi.is_connected() {
+                            display.draw_status_card("Cloud Sync", "Downloading GIFs & Wallpapers...");
+                            if let Ok(new_p) = sync_photos_from_gateway() {
+                                photos = new_p;
+                                active_photo_idx = 0;
+                                last_switch = Instant::now();
+                            }
+                            if let Ok(new_w) = sync_wallpapers_from_gateway() {
+                                wallpapers = new_w;
+                                active_wp_idx = 0;
+                            }
+                            last_cloud_sync = Instant::now();
+                        } else {
+                            current_app = AppId::WifiSetup;
+                        }
+                        ui_dirty = true;
+                    }
+                    UiAction::VolumeDelta(delta) => {
+                        volume = (volume as i16 + delta as i16).clamp(0, 100) as u8;
+                        let _ = codec.set_volume(&mut i2c, volume);
+                        ui_dirty = true;
+                    }
+                    UiAction::ToggleSmart(idx) => {
+                        if idx < smart_states.len() {
+                            smart_states[idx] = !smart_states[idx];
+                        }
+                        ui_dirty = true;
+                    }
+                    UiAction::ToggleAutoRotate => {
+                        auto_rotate = !auto_rotate;
+                        ui_dirty = true;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            if auto_rotate && photos.len() > 1 && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL {
-                active_idx = (active_idx + 1) % photos.len();
-                last_switch = Instant::now();
             }
         }
+
+        std::thread::sleep(Duration::from_millis(20));
     }
 }

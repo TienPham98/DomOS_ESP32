@@ -1,7 +1,7 @@
 //! HTTPS/HTTP photo library sync client for My Photos (GIF + JPEG).
 //! Downloads photos from `{AI_HTTP_BASE}/api/photos/slideshow` directly into PSRAM cache.
 
-use domos_protocol::{ApiResponse, PhotoSlideshow};
+use domos_protocol::{ApiResponse, PhotoSlideshow, WallpaperSlideshow};
 use esp_idf_svc::http::client::{Configuration as HttpConfig, EspHttpConnection};
 use esp_idf_svc::http::Method;
 
@@ -69,6 +69,31 @@ pub fn sync_photos_from_gateway() -> anyhow::Result<Vec<CachedPhoto>> {
             }
             Ok(_) => log::warn!("Skipping empty photo: {url}"),
             Err(e) => log::warn!("Failed downloading {url}: {e}"),
+        }
+    }
+    Ok(results)
+}
+
+pub fn sync_wallpapers_from_gateway() -> anyhow::Result<Vec<CachedPhoto>> {
+    let list_url = format!(
+        "{}/api/wallpapers/slideshow",
+        DEFAULT_AI_HTTP_BASE.trim_end_matches('/')
+    );
+    log::info!("Syncing Wallpapers from {list_url}");
+    let body = http_get_bytes(&list_url)?;
+    let env: ApiResponse<WallpaperSlideshow> = serde_json::from_slice(&body)?;
+    let urls = env.data.map(|d| d.wallpapers).unwrap_or_default();
+
+    let mut results = Vec::new();
+    for url in urls.into_iter().take(MAX_PHOTOS) {
+        if let Ok(bytes) = http_get_bytes(&url) {
+            if !bytes.is_empty() {
+                results.push(CachedPhoto {
+                    url,
+                    is_gif: false,
+                    bytes,
+                });
+            }
         }
     }
     Ok(results)

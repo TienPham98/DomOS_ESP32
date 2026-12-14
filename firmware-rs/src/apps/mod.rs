@@ -1,4 +1,5 @@
 pub mod my_photos;
+pub mod ui;
 
 use domos_protocol::AppId;
 use my_photos::MyPhotosApp;
