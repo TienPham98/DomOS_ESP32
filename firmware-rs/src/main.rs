@@ -132,34 +132,12 @@ fn main() -> anyhow::Result<()> {
     let mut volume: u8 = 80;
     let mut smart_states = [false; 4];
     let mut ui_dirty = true;
+    let mut photo_just_changed = true;
     let mut last_switch = Instant::now();
-    let mut last_cloud_sync = Instant::now();
     let mut last_clock_tick = Instant::now();
-    const CLOUD_RESYNC_INTERVAL: Duration = Duration::from_secs(60);
 
     loop {
         wifi_ok = wifi.is_connected();
-
-        // Periodically check Cloud for new/deleted photos (0 downloads if unchanged)
-        if wifi_ok && last_cloud_sync.elapsed() >= CLOUD_RESYNC_INTERVAL {
-            last_cloud_sync = Instant::now();
-            let mut cache_dirty = false;
-            if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
-                photos = new_p;
-                active_photo_idx = 0;
-                last_switch = Instant::now();
-                cache_dirty = true;
-                ui_dirty = true;
-            }
-            if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
-                wallpapers = new_w;
-                active_wp_idx = 0;
-                cache_dirty = true;
-            }
-            if cache_dirty {
-                save_cache(&photos, &wallpapers);
-            }
-        }
 
         // Process incoming MCP / Voice Gateway commands
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -168,6 +146,7 @@ fn main() -> anyhow::Result<()> {
                     if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
                         photos = new_p;
                         active_photo_idx = 0;
+                        photo_just_changed = true;
                         last_switch = Instant::now();
                         save_cache(&photos, &wallpapers);
                     }
@@ -179,6 +158,7 @@ fn main() -> anyhow::Result<()> {
                             || (bytes.len() >= 6 && &bytes[..6] == b"GIF89a");
                         photos.insert(0, CachedPhoto { url, is_gif, bytes });
                         active_photo_idx = 0;
+                        photo_just_changed = true;
                         last_switch = Instant::now();
                         save_cache(&photos, &wallpapers);
                         current_app = AppId::MyPhotos;
@@ -188,6 +168,9 @@ fn main() -> anyhow::Result<()> {
                 DeviceCommand::LaunchApp(app) => {
                     log::info!("MCP LaunchApp: {}", app.as_str());
                     current_app = app;
+                    if app == AppId::MyPhotos {
+                        photo_just_changed = true;
+                    }
                     ui_dirty = true;
                 }
             }
@@ -201,13 +184,18 @@ fn main() -> anyhow::Result<()> {
             let current = &photos[active_photo_idx];
             if current.is_gif {
                 let mut interrupted = false;
-                let _ = MyPhotosApp::play_gif_once(
+                let clear_first = photo_just_changed;
+                photo_just_changed = false;
+                let res = MyPhotosApp::play_gif_once(
                     &current.bytes,
                     &mut canvas.pixels,
-                    |fb, delay_ms| {
-                        display.blit_rgb565(fb);
-                        let frame_deadline = Instant::now() + Duration::from_millis(delay_ms);
-                        while Instant::now() < frame_deadline {
+                    clear_first,
+                    |fb, dirty, delay_ms, frame_start| {
+                        display.blit_region(fb, dirty.x, dirty.y, dirty.w, dirty.h);
+                        let frame_deadline = frame_start + Duration::from_millis(delay_ms);
+
+                        // Always poll touch at least once per frame, then wait out remaining frame budget
+                        loop {
                             if let Some(ev) = touch.poll(&mut i2c) {
                                 match ev {
                                     TouchEvent::SwipeUp { .. } => {
@@ -218,6 +206,7 @@ fn main() -> anyhow::Result<()> {
                                     }
                                     TouchEvent::SwipeLeft { .. } if photos.len() > 1 => {
                                         active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                        photo_just_changed = true;
                                         last_switch = Instant::now();
                                         interrupted = true;
                                         return false;
@@ -225,6 +214,7 @@ fn main() -> anyhow::Result<()> {
                                     TouchEvent::SwipeRight { .. } if photos.len() > 1 => {
                                         active_photo_idx =
                                             (active_photo_idx + photos.len() - 1) % photos.len();
+                                        photo_just_changed = true;
                                         last_switch = Instant::now();
                                         interrupted = true;
                                         return false;
@@ -246,11 +236,13 @@ fn main() -> anyhow::Result<()> {
                                         } else if x < 90 && photos.len() > 1 {
                                             active_photo_idx =
                                                 (active_photo_idx + photos.len() - 1) % photos.len();
+                                            photo_just_changed = true;
                                             last_switch = Instant::now();
                                             interrupted = true;
                                             return false;
                                         } else if x > 230 && photos.len() > 1 {
                                             active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                            photo_just_changed = true;
                                             last_switch = Instant::now();
                                             interrupted = true;
                                             return false;
@@ -264,26 +256,50 @@ fn main() -> anyhow::Result<()> {
                                 && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
                             {
                                 active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                photo_just_changed = true;
                                 last_switch = Instant::now();
                                 interrupted = true;
                                 return false;
                             }
-                            std::thread::sleep(Duration::from_millis(12));
+                            let now = Instant::now();
+                            if now >= frame_deadline {
+                                std::thread::sleep(Duration::from_millis(1));
+                                break;
+                            }
+                            let rem = frame_deadline.duration_since(now);
+                            std::thread::sleep(rem.min(Duration::from_millis(10)));
                         }
                         true
                     },
                 );
-                if !interrupted
-                    && auto_rotate
-                    && photos.len() > 1
-                    && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
-                {
-                    active_photo_idx = (active_photo_idx + 1) % photos.len();
-                    last_switch = Instant::now();
+                match res {
+                    Ok(0) | Err(_) => {
+                        log::warn!("Skipping unreadable GIF slot #{active_photo_idx}");
+                        if photos.len() > 1 {
+                            active_photo_idx = (active_photo_idx + 1) % photos.len();
+                            photo_just_changed = true;
+                            last_switch = Instant::now();
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(_) => {
+                        if !interrupted
+                            && auto_rotate
+                            && photos.len() > 1
+                            && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
+                        {
+                            active_photo_idx = (active_photo_idx + 1) % photos.len();
+                            photo_just_changed = true;
+                            last_switch = Instant::now();
+                        }
+                    }
                 }
             } else {
-                if MyPhotosApp::decode_jpeg_rgb565(&current.bytes, &mut canvas.pixels).is_ok() {
-                    display.blit_rgb565(&canvas.pixels);
+                if photo_just_changed {
+                    photo_just_changed = false;
+                    if MyPhotosApp::decode_jpeg_rgb565(&current.bytes, &mut canvas.pixels).is_ok() {
+                        display.blit_rgb565(&canvas.pixels);
+                    }
                 }
                 let wait_until = Instant::now() + Duration::from_millis(250);
                 while Instant::now() < wait_until {
@@ -296,12 +312,14 @@ fn main() -> anyhow::Result<()> {
                             }
                             TouchEvent::SwipeLeft { .. } if photos.len() > 1 => {
                                 active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                photo_just_changed = true;
                                 last_switch = Instant::now();
                                 break;
                             }
                             TouchEvent::SwipeRight { .. } if photos.len() > 1 => {
                                 active_photo_idx =
                                     (active_photo_idx + photos.len() - 1) % photos.len();
+                                photo_just_changed = true;
                                 last_switch = Instant::now();
                                 break;
                             }
@@ -320,10 +338,12 @@ fn main() -> anyhow::Result<()> {
                                 } else if x < 90 && photos.len() > 1 {
                                     active_photo_idx =
                                         (active_photo_idx + photos.len() - 1) % photos.len();
+                                    photo_just_changed = true;
                                     last_switch = Instant::now();
                                     break;
                                 } else if x > 230 && photos.len() > 1 {
                                     active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                    photo_just_changed = true;
                                     last_switch = Instant::now();
                                     break;
                                 }
@@ -339,6 +359,7 @@ fn main() -> anyhow::Result<()> {
                     && last_switch.elapsed() >= AUTO_ROTATE_INTERVAL
                 {
                     active_photo_idx = (active_photo_idx + 1) % photos.len();
+                    photo_just_changed = true;
                     last_switch = Instant::now();
                 }
             }
@@ -493,7 +514,10 @@ fn main() -> anyhow::Result<()> {
                 }
                 UiAction::Launch(next) => {
                     current_app = next;
-                    if next == AppId::WifiSetup {
+                    if next == AppId::MyPhotos {
+                        photo_just_changed = true;
+                        last_switch = Instant::now();
+                    } else if next == AppId::WifiSetup {
                         wifi_ui.view = WifiView::List;
                         if wifi_ui.aps.is_empty() {
                             display.draw_status_card("Wi-Fi Setup", "Scanning networks...");
@@ -531,8 +555,8 @@ fn main() -> anyhow::Result<()> {
                             save_cache(&photos, &wallpapers);
                         }
                         active_photo_idx = 0;
+                        photo_just_changed = true;
                         last_switch = Instant::now();
-                        last_cloud_sync = Instant::now();
                         current_app = AppId::MyPhotos;
                     } else {
                         wifi_ui.status = format!("Failed to connect '{}'", ssid);
@@ -559,6 +583,7 @@ fn main() -> anyhow::Result<()> {
                             save_cache(&photos, &wallpapers);
                         }
                         active_photo_idx = 0;
+                        photo_just_changed = true;
                         last_switch = Instant::now();
                         current_app = AppId::MyPhotos;
                     } else {
@@ -583,8 +608,8 @@ fn main() -> anyhow::Result<()> {
                         }
                         if dirty {
                             save_cache(&photos, &wallpapers);
+                            photo_just_changed = true;
                         }
-                        last_cloud_sync = Instant::now();
                     } else {
                         current_app = AppId::WifiSetup;
                     }

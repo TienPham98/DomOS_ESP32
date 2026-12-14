@@ -1,5 +1,6 @@
 //! Pure-Rust ILI9341 320x240 SPI2 DMA display driver for ES3C28P.
-//! Uses the exact vendor power/VCOM/gamma register sequence of `esp_lcd_ili9341`.
+//! Uses the exact vendor power/VCOM/gamma register sequence of `esp_lcd_ili9341`
+//! with a reusable 32 KB internal-RAM DMA bounce buffer and partial dirty-rect blitting.
 
 use embedded_graphics::mono_font::ascii::{FONT_6X10, FONT_9X15_BOLD};
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -15,11 +16,24 @@ use esp_idf_hal::units::FromValueType;
 
 const LCD_W: usize = 320;
 const LCD_H: usize = 240;
+const DMA_CHUNK_BYTES: usize = 32 * 1024; // 32 KB = 51 full lines per DMA transfer
 
 pub struct BoardDisplay<'d> {
     spi: SpiDeviceDriver<'d, SpiDriver<'d>>,
     dc: PinDriver<'d, Output>,
     _backlight: PinDriver<'d, Output>,
+    dma_buf: *mut u8,
+}
+
+impl<'d> Drop for BoardDisplay<'d> {
+    fn drop(&mut self) {
+        if !self.dma_buf.is_null() {
+            unsafe {
+                esp_idf_sys::heap_caps_free(self.dma_buf as *mut _);
+            }
+            self.dma_buf = std::ptr::null_mut();
+        }
+    }
 }
 
 impl<'d> BoardDisplay<'d> {
@@ -41,19 +55,31 @@ impl<'d> BoardDisplay<'d> {
             sclk,
             mosi,
             Some(miso),
-            &DriverConfig::default().dma(Dma::Auto(4096)),
+            &DriverConfig::default().dma(Dma::Auto(DMA_CHUNK_BYTES)),
         )?;
         let spi_cfg = SpiConfig::new().baudrate(40u32.MHz().into());
         let spi = SpiDeviceDriver::new(driver, Some(cs), &spi_cfg)?;
+
+        // Allocate a reusable 32 KB internal DMA-capable bounce buffer once on boot
+        let dma_buf = unsafe {
+            esp_idf_sys::heap_caps_malloc(
+                DMA_CHUNK_BYTES,
+                esp_idf_sys::MALLOC_CAP_DMA | esp_idf_sys::MALLOC_CAP_INTERNAL,
+            ) as *mut u8
+        };
 
         let mut disp = Self {
             spi,
             dc: dc_pin,
             _backlight: backlight,
+            dma_buf,
         };
 
         disp.init_panel()?;
-        log::info!("ILI9341 320x240 SPI2 DMA display ready (exact ES3C28P init)");
+        log::info!(
+            "ILI9341 320x240 SPI2 DMA display ready (32KB DMA buf={})",
+            !disp.dma_buf.is_null()
+        );
         Ok(disp)
     }
 
@@ -133,13 +159,20 @@ impl<'d> BoardDisplay<'d> {
         Ok(())
     }
 
-    /// Blit a 320x240 big-endian RGB565 framebuffer directly via 4KB SPI DMA chunks (~25ms/frame).
+    /// Blit a full 320x240 big-endian RGB565 framebuffer in 5 fast 32 KB DMA transfers.
     pub fn blit_rgb565(&mut self, framebuffer: &[u16]) {
-        if framebuffer.len() < LCD_W * LCD_H {
+        self.blit_region(framebuffer, 0, 0, LCD_W, LCD_H);
+    }
+
+    /// Blit only a dirty sub-rectangle `(x, y, w, h)` from the 320x240 framebuffer via 32 KB internal DMA.
+    pub fn blit_region(&mut self, framebuffer: &[u16], x: usize, y: usize, w: usize, h: usize) {
+        if framebuffer.len() < LCD_W * LCD_H || w == 0 || h == 0 || x >= LCD_W || y >= LCD_H {
             return;
         }
+        let w = w.min(LCD_W - x);
+        let h = h.min(LCD_H - y);
         if self
-            .set_window(0, 0, (LCD_W - 1) as u16, (LCD_H - 1) as u16)
+            .set_window(x as u16, y as u16, (x + w - 1) as u16, (y + h - 1) as u16)
             .is_err()
         {
             return;
@@ -147,12 +180,69 @@ impl<'d> BoardDisplay<'d> {
         if self.dc.set_high().is_err() {
             return;
         }
-        // Cast &[u16] (already big-endian swapped for ILI9341) to &[u8] and stream in 4096-byte DMA chunks
-        let byte_slice: &[u8] = unsafe {
-            std::slice::from_raw_parts(framebuffer.as_ptr() as *const u8, LCD_W * LCD_H * 2)
-        };
-        for chunk in byte_slice.chunks(4096) {
-            let _ = self.spi.write(chunk);
+
+        // Fast path: full-width contiguous transfer
+        if x == 0 && w == LCD_W {
+            let start_px = y * LCD_W;
+            let total_bytes = h * LCD_W * 2;
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    framebuffer.as_ptr().add(start_px) as *const u8,
+                    total_bytes,
+                )
+            };
+            if !self.dma_buf.is_null() {
+                for chunk in src.chunks(DMA_CHUNK_BYTES) {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(chunk.as_ptr(), self.dma_buf, chunk.len());
+                        let dma_slice = std::slice::from_raw_parts(self.dma_buf, chunk.len());
+                        let _ = self.spi.write(dma_slice);
+                    }
+                }
+            } else {
+                for chunk in src.chunks(DMA_CHUNK_BYTES) {
+                    let _ = self.spi.write(chunk);
+                }
+            }
+            return;
+        }
+
+        // Sub-rectangle path: pack scanlines tightly into internal 32 KB DMA buffer and flush
+        let row_bytes = w * 2;
+        if !self.dma_buf.is_null() {
+            let mut filled = 0usize;
+            for row in y..(y + h) {
+                if filled + row_bytes > DMA_CHUNK_BYTES {
+                    unsafe {
+                        let dma_slice = std::slice::from_raw_parts(self.dma_buf, filled);
+                        let _ = self.spi.write(dma_slice);
+                    }
+                    filled = 0;
+                }
+                let src_ptr = unsafe { framebuffer.as_ptr().add(row * LCD_W + x) as *const u8 };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_ptr, self.dma_buf.add(filled), row_bytes);
+                }
+                filled += row_bytes;
+            }
+            if filled > 0 {
+                unsafe {
+                    let dma_slice = std::slice::from_raw_parts(self.dma_buf, filled);
+                    let _ = self.spi.write(dma_slice);
+                }
+            }
+        } else {
+            let mut tmp = vec![0u8; row_bytes];
+            for row in y..(y + h) {
+                let src = unsafe {
+                    std::slice::from_raw_parts(
+                        framebuffer.as_ptr().add(row * LCD_W + x) as *const u8,
+                        row_bytes,
+                    )
+                };
+                tmp.copy_from_slice(src);
+                let _ = self.spi.write(&tmp);
+            }
         }
     }
 
