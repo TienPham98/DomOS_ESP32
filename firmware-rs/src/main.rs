@@ -19,8 +19,9 @@ use esp_idf_hal::peripherals::Peripherals;
 use esp_idf_hal::units::FromValueType;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use services::flash_cache::{load_cache, save_cache};
 use services::photo_sync::{
-    http_get_bytes, sync_photos_from_gateway, sync_wallpapers_from_gateway, CachedPhoto,
+    http_get_bytes, sync_photos_incremental, sync_wallpapers_incremental, CachedPhoto,
 };
 use services::wifi::WifiManager;
 use services::ws_voice::{connect_voice_ws, DeviceCommand};
@@ -52,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         peripherals.pins.gpio46,
         peripherals.pins.gpio45,
     )?;
-    display.draw_status_card("DomOS (Rust)", "Initializing Touch & Audio...");
+    display.draw_status_card("DomOS (Rust)", "Loading cached photos...");
 
     // 3. Hardware reset FT6336G touch controller (GPIO18 LOW 10ms -> HIGH 50ms)
     let mut touch_rst = PinDriver::output(peripherals.pins.gpio18)?;
@@ -73,7 +74,9 @@ fn main() -> anyhow::Result<()> {
         &i2c_cfg,
     )?;
     match probe_ft6336(&mut i2c) {
-        Some((chip, vendor)) => log::info!("FT6336G touch ready (chip=0x{chip:02X}, vendor=0x{vendor:02X})"),
+        Some((chip, vendor)) => {
+            log::info!("FT6336G touch ready (chip=0x{chip:02X}, vendor=0x{vendor:02X})")
+        }
         None => log::warn!("FT6336G probe failed on I2C0 0x38 — check wiring/reset"),
     }
     let mut codec = Es8311::new();
@@ -81,12 +84,17 @@ fn main() -> anyhow::Result<()> {
         log::warn!("ES8311 init warning: {e}");
     }
 
-    // 5. Initialize Wi-Fi Station manager & attempt saved NVS credentials ("wifi_cfg")
-    display.draw_status_card("DomOS (Rust)", "Connecting Wi-Fi...");
+    // 5. Load cached photos & wallpapers from internal 5 MB Flash IMMEDIATELY (<50ms)
+    let (mut photos, mut wallpapers) = load_cache();
+
+    // 6. Initialize Wi-Fi Station manager & attempt saved NVS credentials ("wifi_cfg")
+    if photos.is_empty() {
+        display.draw_status_card("DomOS (Rust)", "Connecting Wi-Fi...");
+    }
     let mut wifi = WifiManager::new(peripherals.modem, sysloop, nvs)?;
     let mut wifi_ok = wifi.connect_saved();
 
-    // 6. Connect Voice Protocol v3 + MCP WebSocket channel
+    // 7. Connect Voice Protocol v3 + MCP WebSocket channel
     let (cmd_tx, cmd_rx) = mpsc::channel::<DeviceCommand>();
     let mut ws_client = if wifi_ok {
         connect_voice_ws(cmd_tx.clone()).ok()
@@ -94,13 +102,23 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
-    // 7. Initial sync of My Photos & Wallpapers from Cloud Gateway
-    let mut photos: Vec<CachedPhoto> = Vec::new();
-    let mut wallpapers: Vec<CachedPhoto> = Vec::new();
+    // 8. Incremental Cloud Sync (only downloads if web library changed, then persists to Flash!)
     if wifi_ok {
-        display.draw_status_card("My Photos (Rust)", "Syncing GIFs from Cloud...");
-        photos = sync_photos_from_gateway().unwrap_or_default();
-        wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+        if photos.is_empty() {
+            display.draw_status_card("My Photos (Rust)", "Downloading GIFs to Flash...");
+        }
+        let mut cache_dirty = false;
+        if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
+            photos = new_p;
+            cache_dirty = true;
+        }
+        if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
+            wallpapers = new_w;
+            cache_dirty = true;
+        }
+        if cache_dirty {
+            save_cache(&photos, &wallpapers);
+        }
     }
 
     // Default boot app is My Photos (as requested by user).
@@ -117,21 +135,29 @@ fn main() -> anyhow::Result<()> {
     let mut last_switch = Instant::now();
     let mut last_cloud_sync = Instant::now();
     let mut last_clock_tick = Instant::now();
-    const CLOUD_RESYNC_INTERVAL: Duration = Duration::from_secs(45);
+    const CLOUD_RESYNC_INTERVAL: Duration = Duration::from_secs(60);
 
     loop {
         wifi_ok = wifi.is_connected();
 
-        // Periodically refresh photos from Cloud when Wi-Fi is up
+        // Periodically check Cloud for new/deleted photos (0 downloads if unchanged)
         if wifi_ok && last_cloud_sync.elapsed() >= CLOUD_RESYNC_INTERVAL {
             last_cloud_sync = Instant::now();
-            if let Ok(new_list) = sync_photos_from_gateway() {
-                if !new_list.is_empty() && new_list.len() != photos.len() {
-                    photos = new_list;
-                    active_photo_idx = 0;
-                    last_switch = Instant::now();
-                    ui_dirty = true;
-                }
+            let mut cache_dirty = false;
+            if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
+                photos = new_p;
+                active_photo_idx = 0;
+                last_switch = Instant::now();
+                cache_dirty = true;
+                ui_dirty = true;
+            }
+            if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
+                wallpapers = new_w;
+                active_wp_idx = 0;
+                cache_dirty = true;
+            }
+            if cache_dirty {
+                save_cache(&photos, &wallpapers);
             }
         }
 
@@ -139,11 +165,11 @@ fn main() -> anyhow::Result<()> {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 DeviceCommand::SyncPhotos => {
-                    display.draw_status_card("My Photos", "Syncing library...");
-                    if let Ok(new_list) = sync_photos_from_gateway() {
-                        photos = new_list;
+                    if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
+                        photos = new_p;
                         active_photo_idx = 0;
                         last_switch = Instant::now();
+                        save_cache(&photos, &wallpapers);
                     }
                     ui_dirty = true;
                 }
@@ -154,6 +180,7 @@ fn main() -> anyhow::Result<()> {
                         photos.insert(0, CachedPhoto { url, is_gif, bytes });
                         active_photo_idx = 0;
                         last_switch = Instant::now();
+                        save_cache(&photos, &wallpapers);
                         current_app = AppId::MyPhotos;
                         ui_dirty = true;
                     }
@@ -407,7 +434,6 @@ fn main() -> anyhow::Result<()> {
         // Poll FT6336G gestures (SwipeUp / SwipeLeft / SwipeRight / Tap)
         if let Some(ev) = touch.poll(&mut i2c) {
             let action = match ev {
-                // Global Swipe UP opens Launcher (Menu) from any app, or MyPhotos from Launcher
                 TouchEvent::SwipeUp { .. } => {
                     if current_app == AppId::Launcher {
                         UiAction::Launch(AppId::MyPhotos)
@@ -415,7 +441,6 @@ fn main() -> anyhow::Result<()> {
                         UiAction::Launch(AppId::Launcher)
                     }
                 }
-                // Swipe LEFT / RIGHT in Wi-Fi list pages networks; Swipe RIGHT in password goes back
                 TouchEvent::SwipeLeft { .. } if current_app == AppId::WifiSetup => {
                     if matches!(wifi_ui.view, WifiView::List)
                         && (wifi_ui.page + 1) * 5 < wifi_ui.aps.len()
@@ -442,13 +467,11 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                // Swipe RIGHT from left edge on any sub-app returns to Launcher
                 TouchEvent::SwipeRight { start_x, .. }
                     if current_app != AppId::Launcher && start_x < 70 =>
                 {
                     UiAction::Launch(AppId::Launcher)
                 }
-                // Clean Tap on UI controls
                 TouchEvent::Tap { x, y } => match current_app {
                     AppId::Launcher => touch_launcher(x, y),
                     AppId::MyPhotos => touch_my_photos_empty(x, y, wifi_ok),
@@ -494,9 +517,19 @@ fn main() -> anyhow::Result<()> {
                         wifi_ui.view = WifiView::List;
                         wifi_ui.status = format!("Connected: {} ({})", ssid, wifi.ip());
                         ws_client = connect_voice_ws(cmd_tx.clone()).ok();
-                        display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
-                        photos = sync_photos_from_gateway().unwrap_or_default();
-                        wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                        display.draw_status_card("Wi-Fi Connected!", "Syncing to Flash...");
+                        let mut dirty = false;
+                        if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
+                            photos = new_p;
+                            dirty = true;
+                        }
+                        if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
+                            wallpapers = new_w;
+                            dirty = true;
+                        }
+                        if dirty {
+                            save_cache(&photos, &wallpapers);
+                        }
                         active_photo_idx = 0;
                         last_switch = Instant::now();
                         last_cloud_sync = Instant::now();
@@ -512,9 +545,19 @@ fn main() -> anyhow::Result<()> {
                     if wifi.connect_saved() {
                         wifi_ui.status = format!("Connected: {} ({})", wifi.ssid(), wifi.ip());
                         ws_client = connect_voice_ws(cmd_tx.clone()).ok();
-                        display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
-                        photos = sync_photos_from_gateway().unwrap_or_default();
-                        wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                        display.draw_status_card("Wi-Fi Connected!", "Syncing to Flash...");
+                        let mut dirty = false;
+                        if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
+                            photos = new_p;
+                            dirty = true;
+                        }
+                        if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
+                            wallpapers = new_w;
+                            dirty = true;
+                        }
+                        if dirty {
+                            save_cache(&photos, &wallpapers);
+                        }
                         active_photo_idx = 0;
                         last_switch = Instant::now();
                         current_app = AppId::MyPhotos;
@@ -525,15 +568,21 @@ fn main() -> anyhow::Result<()> {
                 }
                 UiAction::SyncCloud => {
                     if wifi.is_connected() {
-                        display.draw_status_card("Cloud Sync", "Downloading GIFs & Wallpapers...");
-                        if let Ok(new_p) = sync_photos_from_gateway() {
+                        display.draw_status_card("Cloud Sync", "Checking for new GIFs...");
+                        let mut dirty = false;
+                        if let Ok(Some(new_p)) = sync_photos_incremental(&photos) {
                             photos = new_p;
                             active_photo_idx = 0;
                             last_switch = Instant::now();
+                            dirty = true;
                         }
-                        if let Ok(new_w) = sync_wallpapers_from_gateway() {
+                        if let Ok(Some(new_w)) = sync_wallpapers_incremental(&wallpapers) {
                             wallpapers = new_w;
                             active_wp_idx = 0;
+                            dirty = true;
+                        }
+                        if dirty {
+                            save_cache(&photos, &wallpapers);
                         }
                         last_cloud_sync = Instant::now();
                     } else {
