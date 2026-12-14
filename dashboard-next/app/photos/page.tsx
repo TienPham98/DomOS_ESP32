@@ -40,13 +40,21 @@ export default function MyPhotosPage() {
 
   useEffect(() => {
     let active = true;
-    void loadPhotosFromBackend().then((list) => {
-      if (active && list) setPhotos(list);
-    });
+    const controller = new AbortController();
+    fetchCloudPhotos(controller.signal)
+      .then((list) => {
+        if (active) setPhotos(list);
+      })
+      .catch((e) => {
+        if (!active || controller.signal.aborted) return;
+        console.warn("Cloud photos API unavailable:", e);
+        setStatusMessage("Error: Cloud backend is unavailable. Please try again shortly.");
+      });
     return () => {
       active = false;
+      controller.abort();
     };
-  }, [loadPhotosFromBackend]);
+  }, []);
 
   const handlePushToDevice = async (photo?: Photo) => {
     const target = photo || photos.find((p) => p.id === selected);

@@ -132,7 +132,7 @@ async def _core_request(
 ) -> httpx.Response:
     headers = {"Content-Type": content_type} if content_type else None
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             return await client.request(
                 method,
                 f"{settings.CORE_BACKEND_URL.rstrip('/')}{path}",
@@ -454,7 +454,7 @@ async def delete_wallpaper(
 @app.get("/api/wallpapers/slideshow")
 async def proxy_wallpapers_slideshow(request: Request) -> JSONResponse:
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             response = await client.get(
                 f"{settings.CORE_BACKEND_URL.rstrip('/')}/api/wallpapers/slideshow",
                 timeout=5.0,
@@ -476,7 +476,7 @@ async def proxy_wallpaper_file(filename: str) -> Response:
     if safe_name != filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             response = await client.get(
                 f"{settings.CORE_BACKEND_URL.rstrip('/')}/uploads/wallpapers/{safe_name}",
                 timeout=10.0,
@@ -548,7 +548,7 @@ async def delete_photo(
 @app.get("/api/photos/slideshow")
 async def proxy_photos_slideshow(request: Request) -> JSONResponse:
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             response = await client.get(
                 f"{settings.CORE_BACKEND_URL.rstrip('/')}/api/photos/slideshow",
                 timeout=5.0,
@@ -571,7 +571,7 @@ async def proxy_photo_file(filename: str) -> Response:
         raise HTTPException(status_code=400, detail="Invalid filename")
     default_media = "image/gif" if safe_name.lower().endswith(".gif") else "image/jpeg"
     try:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             response = await client.get(
                 f"{settings.CORE_BACKEND_URL.rstrip('/')}/uploads/photos/{safe_name}",
                 timeout=15.0,
