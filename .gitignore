@@ -36,3 +36,8 @@ backend-go/server.exe~
 firmware/managed_components/
 firmware/.managed_components_backup_*/
 firmware/build-*/
+
+# Rust build outputs
+/target/
+firmware-rs/target/
+crates/domos-dashboard/dist/
