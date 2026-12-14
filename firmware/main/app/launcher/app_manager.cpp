@@ -2986,7 +2986,7 @@ bool AppManager::Start(ES3C28PBoard *board, WifiService *wifi, MqttService *mqtt
     Register(&smart_home);
     Register(&assistant_app);
     Register(&ota_app);
-    Launch("launcher");
+    Launch("my-photos");
     return true;
 }
 

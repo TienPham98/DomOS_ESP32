@@ -30,6 +30,7 @@ struct DeferredNetworkContext {
     MqttService *mqtt;
     EventBus *events;
     AssistantService *assistant;
+    AppManager *apps;
 };
 
 void StartNetworkClientsWhenWifiReady(void *context)
@@ -45,6 +46,10 @@ void StartNetworkClientsWhenWifiReady(void *context)
     // Voice belongs to the device, not the Assistant screen. WsClient handles
     // reconnects after Wi-Fi/server outages without opening another session.
     if (services->assistant != nullptr) services->assistant->OpenAudioChannel();
+    if (services->apps != nullptr) {
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        services->apps->RequestPhotosSync();
+    }
     vTaskDelete(nullptr);
 }
 } // namespace
@@ -118,7 +123,7 @@ extern "C" void app_main(void)
     // Defer network clients until the station is fully associated and IP_EVENT_GOT_IP has
     // been received. This also guarantees AppManager has installed its message
     // handler before the broker can deliver commands.
-    static DeferredNetworkContext network_context{&wifi, &mqtt, &events, assistant_ready ? &assistant : nullptr};
+    static DeferredNetworkContext network_context{&wifi, &mqtt, &events, assistant_ready ? &assistant : nullptr, &apps};
     if (!tasks.Start("network_start", StartNetworkClientsWhenWifiReady, &network_context, 4096, 3)) {
         ESP_LOGW("domos", "Network deferred-start task did not start");
     }
