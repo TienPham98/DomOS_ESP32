@@ -8,7 +8,7 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Text};
 use esp_idf_hal::delay::FreeRtos;
-use esp_idf_hal::gpio::{AnyIOPin, Gpio10, Gpio11, Gpio12, Gpio13, Gpio45, Gpio46, Output, PinDriver};
+use esp_idf_hal::gpio::{Gpio10, Gpio11, Gpio12, Gpio13, Gpio45, Gpio46, Output, PinDriver};
 use esp_idf_hal::spi::config::{Config as SpiConfig, DriverConfig};
 use esp_idf_hal::spi::{SpiDeviceDriver, SpiDriver, SPI2};
 use esp_idf_hal::units::FromValueType;
@@ -17,25 +17,25 @@ use mipidsi::options::{ColorOrder, Orientation, Rotation};
 use mipidsi::{Builder, Display};
 
 pub type Ili9341Display<'d> = Display<
-    SPIInterface<SpiDeviceDriver<'d, SpiDriver<'d>>, PinDriver<'d, Gpio46, Output>>,
+    SPIInterface<SpiDeviceDriver<'d, SpiDriver<'d>>, PinDriver<'d, Output>>,
     ILI9341Rgb565,
     mipidsi::NoResetPin,
 >;
 
 pub struct BoardDisplay<'d> {
     pub lcd: Ili9341Display<'d>,
-    _backlight: PinDriver<'d, Gpio45, Output>,
+    _backlight: PinDriver<'d, Output>,
 }
 
 impl<'d> BoardDisplay<'d> {
     pub fn init(
-        spi2: SPI2,
-        sclk: Gpio12,
-        mosi: Gpio11,
-        miso: Gpio13,
-        cs: Gpio10,
-        dc: Gpio46,
-        bl: Gpio45,
+        spi2: SPI2<'d>,
+        sclk: Gpio12<'d>,
+        mosi: Gpio11<'d>,
+        miso: Gpio13<'d>,
+        cs: Gpio10<'d>,
+        dc: Gpio46<'d>,
+        bl: Gpio45<'d>,
     ) -> anyhow::Result<Self> {
         let mut backlight = PinDriver::output(bl)?;
         backlight.set_high()?;
@@ -55,7 +55,6 @@ impl<'d> BoardDisplay<'d> {
             .map_err(|e| anyhow::anyhow!("ILI9341 init error: {e:?}"))?;
 
         let _ = lcd.clear(Rgb565::BLACK);
-        let _ = AnyIOPin::downgrade; // keep import warning-free if unused
 
         Ok(Self {
             lcd,

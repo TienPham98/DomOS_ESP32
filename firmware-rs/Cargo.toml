@@ -12,7 +12,7 @@ debug = true
 opt-level = "z"
 
 [features]
-default = ["std", "embassy", "esp-idf-svc/native"]
+default = ["std", "esp-idf-svc/native"]
 pio = ["esp-idf-svc/pio"]
 std = ["alloc", "esp-idf-svc/binstart", "esp-idf-svc/std"]
 alloc = ["esp-idf-svc/alloc"]
@@ -22,9 +22,9 @@ embassy = ["esp-idf-svc/embassy-sync", "esp-idf-svc/critical-section", "esp-idf-
 
 [dependencies]
 domos-protocol = { path = "../crates/domos-protocol", default-features = false }
-esp-idf-svc = { version = "0.50", default-features = false }
-esp-idf-hal = "0.45"
-esp-idf-sys = { version = "0.36", features = ["binstart"] }
+esp-idf-svc = { version = "0.54", default-features = false }
+esp-idf-hal = "0.48"
+esp-idf-sys = { version = "0.39", features = ["binstart"] }
 embedded-graphics = "0.8"
 display-interface-spi = "0.5"
 mipidsi = "0.8"

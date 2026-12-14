@@ -31,7 +31,7 @@ pub fn load_wifi_credentials(nvs_partition: &EspDefaultNvsPartition) -> WifiCred
 }
 
 pub fn connect_wifi<'d>(
-    modem: Modem,
+    modem: Modem<'d>,
     sysloop: EspSystemEventLoop,
     nvs: EspDefaultNvsPartition,
 ) -> anyhow::Result<BlockingWifi<EspWifi<'d>>> {
