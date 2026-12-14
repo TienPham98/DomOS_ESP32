@@ -11,7 +11,7 @@ use apps::ui::{
 };
 use board::display::{BoardDisplay, FramebufferCanvas};
 use board::es8311::Es8311;
-use board::ft6336::read_touch;
+use board::ft6336::{probe_ft6336, TouchEvent, TouchTracker};
 use domos_protocol::AppId;
 use esp_idf_hal::gpio::PinDriver;
 use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
@@ -61,14 +61,21 @@ fn main() -> anyhow::Result<()> {
     touch_rst.set_high()?;
     std::thread::sleep(Duration::from_millis(50));
 
-    // 4. Initialize I2C0 (SDA=16, SCL=15 @ 400kHz) for FT6336G Touch + ES8311 Audio Codec
-    let i2c_cfg = I2cConfig::new().baudrate(400u32.kHz().into());
+    // 4. Initialize I2C0 (SDA=16, SCL=15 @ 400kHz, internal pullups enabled) for FT6336G + ES8311
+    let i2c_cfg = I2cConfig::new()
+        .baudrate(400u32.kHz().into())
+        .sda_enable_pullup(true)
+        .scl_enable_pullup(true);
     let mut i2c = I2cDriver::new(
         peripherals.i2c0,
         peripherals.pins.gpio16,
         peripherals.pins.gpio15,
         &i2c_cfg,
     )?;
+    match probe_ft6336(&mut i2c) {
+        Some((chip, vendor)) => log::info!("FT6336G touch ready (chip=0x{chip:02X}, vendor=0x{vendor:02X})"),
+        None => log::warn!("FT6336G probe failed on I2C0 0x38 — check wiring/reset"),
+    }
     let mut codec = Es8311::new();
     if let Err(e) = codec.init(&mut i2c) {
         log::warn!("ES8311 init warning: {e}");
@@ -100,6 +107,7 @@ fn main() -> anyhow::Result<()> {
     let mut current_app = AppId::MyPhotos;
     let mut wifi_ui = WifiSetupUi::new();
     let mut canvas = FramebufferCanvas::new();
+    let mut touch = TouchTracker::new();
     let mut active_photo_idx: usize = 0;
     let mut active_wp_idx: usize = 0;
     let mut auto_rotate = true;
@@ -107,7 +115,6 @@ fn main() -> anyhow::Result<()> {
     let mut smart_states = [false; 4];
     let mut ui_dirty = true;
     let mut last_switch = Instant::now();
-    let mut last_touch = Instant::now();
     let mut last_cloud_sync = Instant::now();
     let mut last_clock_tick = Instant::now();
     const CLOUD_RESYNC_INTERVAL: Duration = Duration::from_secs(45);
@@ -174,32 +181,55 @@ fn main() -> anyhow::Result<()> {
                         display.blit_rgb565(fb);
                         let frame_deadline = Instant::now() + Duration::from_millis(delay_ms);
                         while Instant::now() < frame_deadline {
-                            if last_touch.elapsed() > Duration::from_millis(320) {
-                                if let Some(pt) = read_touch(&mut i2c) {
-                                    last_touch = Instant::now();
-                                    log::info!("Touch(Photos): ({}, {})", pt.x, pt.y);
-                                    if (pt.x < 80 && pt.y > 180)
-                                        || (pt.x >= 90 && pt.x <= 230 && pt.y >= 70 && pt.y <= 170)
-                                    {
+                            if let Some(ev) = touch.poll(&mut i2c) {
+                                match ev {
+                                    TouchEvent::SwipeUp { .. } => {
                                         current_app = AppId::Launcher;
                                         ui_dirty = true;
                                         interrupted = true;
                                         return false;
-                                    } else if pt.x > 240 && pt.y < 60 {
-                                        auto_rotate = !auto_rotate;
-                                        log::info!("My Photos auto-rotate: {auto_rotate}");
-                                    } else if pt.x < 85 && photos.len() > 1 {
-                                        active_photo_idx =
-                                            (active_photo_idx + photos.len() - 1) % photos.len();
-                                        last_switch = Instant::now();
-                                        interrupted = true;
-                                        return false;
-                                    } else if pt.x > 235 && photos.len() > 1 {
+                                    }
+                                    TouchEvent::SwipeLeft { .. } if photos.len() > 1 => {
                                         active_photo_idx = (active_photo_idx + 1) % photos.len();
                                         last_switch = Instant::now();
                                         interrupted = true;
                                         return false;
                                     }
+                                    TouchEvent::SwipeRight { .. } if photos.len() > 1 => {
+                                        active_photo_idx =
+                                            (active_photo_idx + photos.len() - 1) % photos.len();
+                                        last_switch = Instant::now();
+                                        interrupted = true;
+                                        return false;
+                                    }
+                                    TouchEvent::SwipeDown { .. } => {
+                                        auto_rotate = !auto_rotate;
+                                        log::info!("My Photos auto-rotate: {auto_rotate}");
+                                    }
+                                    TouchEvent::Tap { x, y } => {
+                                        if (x < 90 && y > 175)
+                                            || (x >= 90 && x <= 230 && y >= 65 && y <= 175)
+                                        {
+                                            current_app = AppId::Launcher;
+                                            ui_dirty = true;
+                                            interrupted = true;
+                                            return false;
+                                        } else if x > 235 && y < 60 {
+                                            auto_rotate = !auto_rotate;
+                                        } else if x < 90 && photos.len() > 1 {
+                                            active_photo_idx =
+                                                (active_photo_idx + photos.len() - 1) % photos.len();
+                                            last_switch = Instant::now();
+                                            interrupted = true;
+                                            return false;
+                                        } else if x > 230 && photos.len() > 1 {
+                                            active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                            last_switch = Instant::now();
+                                            interrupted = true;
+                                            return false;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                             if auto_rotate
@@ -211,7 +241,7 @@ fn main() -> anyhow::Result<()> {
                                 interrupted = true;
                                 return false;
                             }
-                            std::thread::sleep(Duration::from_millis(10));
+                            std::thread::sleep(Duration::from_millis(12));
                         }
                         true
                     },
@@ -230,30 +260,51 @@ fn main() -> anyhow::Result<()> {
                 }
                 let wait_until = Instant::now() + Duration::from_millis(250);
                 while Instant::now() < wait_until {
-                    if last_touch.elapsed() > Duration::from_millis(320) {
-                        if let Some(pt) = read_touch(&mut i2c) {
-                            last_touch = Instant::now();
-                            if (pt.x < 80 && pt.y > 180)
-                                || (pt.x >= 90 && pt.x <= 230 && pt.y >= 70 && pt.y <= 170)
-                            {
+                    if let Some(ev) = touch.poll(&mut i2c) {
+                        match ev {
+                            TouchEvent::SwipeUp { .. } => {
                                 current_app = AppId::Launcher;
                                 ui_dirty = true;
                                 break;
-                            } else if pt.x > 240 && pt.y < 60 {
-                                auto_rotate = !auto_rotate;
-                            } else if pt.x < 85 && photos.len() > 1 {
-                                active_photo_idx =
-                                    (active_photo_idx + photos.len() - 1) % photos.len();
-                                last_switch = Instant::now();
-                                break;
-                            } else if pt.x > 235 && photos.len() > 1 {
+                            }
+                            TouchEvent::SwipeLeft { .. } if photos.len() > 1 => {
                                 active_photo_idx = (active_photo_idx + 1) % photos.len();
                                 last_switch = Instant::now();
                                 break;
                             }
+                            TouchEvent::SwipeRight { .. } if photos.len() > 1 => {
+                                active_photo_idx =
+                                    (active_photo_idx + photos.len() - 1) % photos.len();
+                                last_switch = Instant::now();
+                                break;
+                            }
+                            TouchEvent::SwipeDown { .. } => {
+                                auto_rotate = !auto_rotate;
+                            }
+                            TouchEvent::Tap { x, y } => {
+                                if (x < 90 && y > 175)
+                                    || (x >= 90 && x <= 230 && y >= 65 && y <= 175)
+                                {
+                                    current_app = AppId::Launcher;
+                                    ui_dirty = true;
+                                    break;
+                                } else if x > 235 && y < 60 {
+                                    auto_rotate = !auto_rotate;
+                                } else if x < 90 && photos.len() > 1 {
+                                    active_photo_idx =
+                                        (active_photo_idx + photos.len() - 1) % photos.len();
+                                    last_switch = Instant::now();
+                                    break;
+                                } else if x > 230 && photos.len() > 1 {
+                                    active_photo_idx = (active_photo_idx + 1) % photos.len();
+                                    last_switch = Instant::now();
+                                    break;
+                                }
+                            }
+                            _ => {}
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(15));
                 }
                 if current_app == AppId::MyPhotos
                     && auto_rotate
@@ -283,22 +334,37 @@ fn main() -> anyhow::Result<()> {
                 }
                 ui_dirty = false;
             }
-            if last_touch.elapsed() > Duration::from_millis(320) {
-                if let Some(pt) = read_touch(&mut i2c) {
-                    last_touch = Instant::now();
-                    if pt.x < 85 && pt.y < 180 && wallpapers.len() > 1 {
-                        active_wp_idx = (active_wp_idx + wallpapers.len() - 1) % wallpapers.len();
-                        ui_dirty = true;
-                    } else if pt.x > 235 && wallpapers.len() > 1 {
-                        active_wp_idx = (active_wp_idx + 1) % wallpapers.len();
-                        ui_dirty = true;
-                    } else {
+            if let Some(ev) = touch.poll(&mut i2c) {
+                match ev {
+                    TouchEvent::SwipeUp { .. } => {
                         current_app = AppId::Launcher;
                         ui_dirty = true;
                     }
+                    TouchEvent::SwipeLeft { .. } if wallpapers.len() > 1 => {
+                        active_wp_idx = (active_wp_idx + 1) % wallpapers.len();
+                        ui_dirty = true;
+                    }
+                    TouchEvent::SwipeRight { .. } if wallpapers.len() > 1 => {
+                        active_wp_idx = (active_wp_idx + wallpapers.len() - 1) % wallpapers.len();
+                        ui_dirty = true;
+                    }
+                    TouchEvent::Tap { x, .. } => {
+                        if x < 85 && wallpapers.len() > 1 {
+                            active_wp_idx =
+                                (active_wp_idx + wallpapers.len() - 1) % wallpapers.len();
+                            ui_dirty = true;
+                        } else if x > 235 && wallpapers.len() > 1 {
+                            active_wp_idx = (active_wp_idx + 1) % wallpapers.len();
+                            ui_dirty = true;
+                        } else {
+                            current_app = AppId::Launcher;
+                            ui_dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(15));
             continue;
         }
 
@@ -338,120 +404,161 @@ fn main() -> anyhow::Result<()> {
             ui_dirty = false;
         }
 
-        // Poll FT6336G touch and dispatch UI action
-        if last_touch.elapsed() > Duration::from_millis(220) {
-            if let Some(pt) = read_touch(&mut i2c) {
-                last_touch = Instant::now();
-                log::info!("Touch({}): ({}, {})", current_app.as_str(), pt.x, pt.y);
-                let action = match current_app {
-                    AppId::Launcher => touch_launcher(pt.x, pt.y),
-                    AppId::MyPhotos => touch_my_photos_empty(pt.x, pt.y, wifi_ok),
-                    AppId::WifiSetup => touch_wifi_setup(pt.x, pt.y, &mut wifi_ui),
-                    AppId::Clock => touch_clock(pt.x, pt.y),
-                    AppId::Settings => touch_settings(pt.x, pt.y),
-                    AppId::SmartHome => touch_smart_home(pt.x, pt.y),
-                    AppId::Assistant => touch_simple_app(pt.x, pt.y, false),
-                    AppId::TrackingStatus | AppId::Wallpaper => touch_simple_app(pt.x, pt.y, true),
+        // Poll FT6336G gestures (SwipeUp / SwipeLeft / SwipeRight / Tap)
+        if let Some(ev) = touch.poll(&mut i2c) {
+            let action = match ev {
+                // Global Swipe UP opens Launcher (Menu) from any app, or MyPhotos from Launcher
+                TouchEvent::SwipeUp { .. } => {
+                    if current_app == AppId::Launcher {
+                        UiAction::Launch(AppId::MyPhotos)
+                    } else {
+                        UiAction::Launch(AppId::Launcher)
+                    }
+                }
+                // Swipe LEFT / RIGHT in Wi-Fi list pages networks; Swipe RIGHT in password goes back
+                TouchEvent::SwipeLeft { .. } if current_app == AppId::WifiSetup => {
+                    if matches!(wifi_ui.view, WifiView::List)
+                        && (wifi_ui.page + 1) * 5 < wifi_ui.aps.len()
+                    {
+                        wifi_ui.page += 1;
+                        UiAction::Redraw
+                    } else {
+                        UiAction::None
+                    }
+                }
+                TouchEvent::SwipeRight { .. } if current_app == AppId::WifiSetup => {
+                    match wifi_ui.view {
+                        WifiView::Password => {
+                            wifi_ui.view = WifiView::List;
+                            UiAction::Redraw
+                        }
+                        WifiView::List => {
+                            if wifi_ui.page > 0 {
+                                wifi_ui.page -= 1;
+                                UiAction::Redraw
+                            } else {
+                                UiAction::Launch(AppId::Launcher)
+                            }
+                        }
+                    }
+                }
+                // Swipe RIGHT from left edge on any sub-app returns to Launcher
+                TouchEvent::SwipeRight { start_x, .. }
+                    if current_app != AppId::Launcher && start_x < 70 =>
+                {
+                    UiAction::Launch(AppId::Launcher)
+                }
+                // Clean Tap on UI controls
+                TouchEvent::Tap { x, y } => match current_app {
+                    AppId::Launcher => touch_launcher(x, y),
+                    AppId::MyPhotos => touch_my_photos_empty(x, y, wifi_ok),
+                    AppId::WifiSetup => touch_wifi_setup(x, y, &mut wifi_ui),
+                    AppId::Clock => touch_clock(x, y),
+                    AppId::Settings => touch_settings(x, y),
+                    AppId::SmartHome => touch_smart_home(x, y),
+                    AppId::Assistant => touch_simple_app(x, y, false),
+                    AppId::TrackingStatus | AppId::Wallpaper => touch_simple_app(x, y, true),
                     _ => UiAction::Launch(AppId::Launcher),
-                };
+                },
+                _ => UiAction::None,
+            };
 
-                match action {
-                    UiAction::None => {}
-                    UiAction::Redraw => {
-                        ui_dirty = true;
-                    }
-                    UiAction::Launch(next) => {
-                        current_app = next;
-                        if next == AppId::WifiSetup {
-                            wifi_ui.view = WifiView::List;
-                            if wifi_ui.aps.is_empty() {
-                                display.draw_status_card("Wi-Fi Setup", "Scanning networks...");
-                                wifi_ui.aps = wifi.scan_networks();
-                                wifi_ui.page = 0;
-                                wifi_ui.status = format!("Found {} networks", wifi_ui.aps.len());
-                            }
+            match action {
+                UiAction::None => {}
+                UiAction::Redraw => {
+                    ui_dirty = true;
+                }
+                UiAction::Launch(next) => {
+                    current_app = next;
+                    if next == AppId::WifiSetup {
+                        wifi_ui.view = WifiView::List;
+                        if wifi_ui.aps.is_empty() {
+                            display.draw_status_card("Wi-Fi Setup", "Scanning networks...");
+                            wifi_ui.aps = wifi.scan_networks();
+                            wifi_ui.page = 0;
+                            wifi_ui.status = format!("Found {} networks", wifi_ui.aps.len());
                         }
-                        ui_dirty = true;
                     }
-                    UiAction::WifiScan => {
-                        display.draw_status_card("Wi-Fi Setup", "Scanning nearby APs...");
-                        wifi_ui.aps = wifi.scan_networks();
-                        wifi_ui.page = 0;
-                        wifi_ui.status = format!("Found {} networks", wifi_ui.aps.len());
-                        ui_dirty = true;
+                    ui_dirty = true;
+                }
+                UiAction::WifiScan => {
+                    display.draw_status_card("Wi-Fi Setup", "Scanning nearby APs...");
+                    wifi_ui.aps = wifi.scan_networks();
+                    wifi_ui.page = 0;
+                    wifi_ui.status = format!("Found {} networks", wifi_ui.aps.len());
+                    ui_dirty = true;
+                }
+                UiAction::WifiConnect { ssid, password } => {
+                    display.draw_status_card("Connecting Wi-Fi...", &ssid);
+                    if wifi.connect_to(&ssid, &password, true) {
+                        wifi_ui.view = WifiView::List;
+                        wifi_ui.status = format!("Connected: {} ({})", ssid, wifi.ip());
+                        ws_client = connect_voice_ws(cmd_tx.clone()).ok();
+                        display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
+                        photos = sync_photos_from_gateway().unwrap_or_default();
+                        wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                        active_photo_idx = 0;
+                        last_switch = Instant::now();
+                        last_cloud_sync = Instant::now();
+                        current_app = AppId::MyPhotos;
+                    } else {
+                        wifi_ui.status = format!("Failed to connect '{}'", ssid);
+                        wifi_ui.view = WifiView::List;
                     }
-                    UiAction::WifiConnect { ssid, password } => {
-                        display.draw_status_card("Connecting Wi-Fi...", &ssid);
-                        if wifi.connect_to(&ssid, &password, true) {
-                            wifi_ui.view = WifiView::List;
-                            wifi_ui.status = format!("Connected: {} ({})", ssid, wifi.ip());
-                            ws_client = connect_voice_ws(cmd_tx.clone()).ok();
-                            display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
-                            photos = sync_photos_from_gateway().unwrap_or_default();
-                            wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                    ui_dirty = true;
+                }
+                UiAction::WifiReconnectSaved => {
+                    display.draw_status_card("Wi-Fi Setup", "Connecting saved Wi-Fi...");
+                    if wifi.connect_saved() {
+                        wifi_ui.status = format!("Connected: {} ({})", wifi.ssid(), wifi.ip());
+                        ws_client = connect_voice_ws(cmd_tx.clone()).ok();
+                        display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
+                        photos = sync_photos_from_gateway().unwrap_or_default();
+                        wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
+                        active_photo_idx = 0;
+                        last_switch = Instant::now();
+                        current_app = AppId::MyPhotos;
+                    } else {
+                        wifi_ui.status = "Saved Wi-Fi failed".to_string();
+                    }
+                    ui_dirty = true;
+                }
+                UiAction::SyncCloud => {
+                    if wifi.is_connected() {
+                        display.draw_status_card("Cloud Sync", "Downloading GIFs & Wallpapers...");
+                        if let Ok(new_p) = sync_photos_from_gateway() {
+                            photos = new_p;
                             active_photo_idx = 0;
                             last_switch = Instant::now();
-                            last_cloud_sync = Instant::now();
-                            current_app = AppId::MyPhotos;
-                        } else {
-                            wifi_ui.status = format!("Failed to connect '{}'", ssid);
-                            wifi_ui.view = WifiView::List;
                         }
-                        ui_dirty = true;
-                    }
-                    UiAction::WifiReconnectSaved => {
-                        display.draw_status_card("Wi-Fi Setup", "Connecting saved Wi-Fi...");
-                        if wifi.connect_saved() {
-                            wifi_ui.status = format!("Connected: {} ({})", wifi.ssid(), wifi.ip());
-                            ws_client = connect_voice_ws(cmd_tx.clone()).ok();
-                            display.draw_status_card("Wi-Fi Connected!", "Syncing My Photos...");
-                            photos = sync_photos_from_gateway().unwrap_or_default();
-                            wallpapers = sync_wallpapers_from_gateway().unwrap_or_default();
-                            active_photo_idx = 0;
-                            last_switch = Instant::now();
-                            current_app = AppId::MyPhotos;
-                        } else {
-                            wifi_ui.status = "Saved Wi-Fi failed".to_string();
+                        if let Ok(new_w) = sync_wallpapers_from_gateway() {
+                            wallpapers = new_w;
+                            active_wp_idx = 0;
                         }
-                        ui_dirty = true;
+                        last_cloud_sync = Instant::now();
+                    } else {
+                        current_app = AppId::WifiSetup;
                     }
-                    UiAction::SyncCloud => {
-                        if wifi.is_connected() {
-                            display.draw_status_card("Cloud Sync", "Downloading GIFs & Wallpapers...");
-                            if let Ok(new_p) = sync_photos_from_gateway() {
-                                photos = new_p;
-                                active_photo_idx = 0;
-                                last_switch = Instant::now();
-                            }
-                            if let Ok(new_w) = sync_wallpapers_from_gateway() {
-                                wallpapers = new_w;
-                                active_wp_idx = 0;
-                            }
-                            last_cloud_sync = Instant::now();
-                        } else {
-                            current_app = AppId::WifiSetup;
-                        }
-                        ui_dirty = true;
+                    ui_dirty = true;
+                }
+                UiAction::VolumeDelta(delta) => {
+                    volume = (volume as i16 + delta as i16).clamp(0, 100) as u8;
+                    let _ = codec.set_volume(&mut i2c, volume);
+                    ui_dirty = true;
+                }
+                UiAction::ToggleSmart(idx) => {
+                    if idx < smart_states.len() {
+                        smart_states[idx] = !smart_states[idx];
                     }
-                    UiAction::VolumeDelta(delta) => {
-                        volume = (volume as i16 + delta as i16).clamp(0, 100) as u8;
-                        let _ = codec.set_volume(&mut i2c, volume);
-                        ui_dirty = true;
-                    }
-                    UiAction::ToggleSmart(idx) => {
-                        if idx < smart_states.len() {
-                            smart_states[idx] = !smart_states[idx];
-                        }
-                        ui_dirty = true;
-                    }
-                    UiAction::ToggleAutoRotate => {
-                        auto_rotate = !auto_rotate;
-                        ui_dirty = true;
-                    }
+                    ui_dirty = true;
+                }
+                UiAction::ToggleAutoRotate => {
+                    auto_rotate = !auto_rotate;
+                    ui_dirty = true;
                 }
             }
         }
 
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
